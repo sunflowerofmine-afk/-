@@ -51,7 +51,20 @@ def main():
     if prev_close:
         print(f"전일 종가 {prev_close:,} → 시가 {o:,}  갭 {(o/prev_close-1)*100:+.2f}%")
         print(f"하루 등락 {(c/prev_close-1)*100:+.2f}% = 갭 {(o/prev_close-1)*100:+.2f}% + 장중(시가→종가) {(c/o-1)*100:+.2f}%")
-    print(f"고가 {hi[2]:,}({hi[1]})  저가 {lo[2]:,}({lo[1]})  종가 {c:,}")
+    print(f"고가 {hi[2]:,}({hi[1]})  저가 {lo[2]:,}({lo[1]})  마지막 분봉 {c:,}({d[-1][1]})")
+    # 15:30 동시호가 봉이 분봉에 없을 때가 있다(2026-11-30 하닉) — 공식 종가·거래대금은 정규장 종가 파일로 맞춘다
+    from pathlib import Path
+    kc = Path("data/krx_close") / f"{day[:4]}-{day[4:6]}-{day[6:]}.csv"
+    if kc.exists():
+        import csv
+        row = next((r for r in csv.DictReader(open(kc, encoding="utf-8-sig")) if r["종목코드"] == code), None)
+        if row:
+            close, tv = float(row["현재가"]), float(row["거래대금"]) / 1e8
+            px = [r[2] for r in d]
+            seen = sum(v * p for v, p in zip(vol, px)) / 1e8
+            print(f"공식 종가 {close:,.0f}" + (f" — 마지막 분봉 대비 {(close/c-1)*100:+.2f}%(동시호가)" if d[-1][1] != "1530" else ""))
+            if d[-1][1] != "1530":
+                print(f"동시호가(15:20부터 15:30) 추정 거래대금 약 {tv-seen:,.0f}억 = 정규장 {tv:,.0f}억의 {(tv-seen)/tv*100:.0f}% (분봉에 없음)")
     one = sorted(((d[i][1], d[i][2]/d[i-1][2]-1, vol[i]) for i in range(1, len(d)) if d[i][1] != "1530"), key=lambda x: x[1])
     print("1분 최대 낙폭: " + ", ".join(f"{t} {r*100:+.2f}%(거래량 {v:,})" for t, r, v in one[:3]))
     w = sorted(((d[i][1], d[i+10][2]/d[i][2]-1) for i in range(len(d) - 11)), key=lambda x: x[1])

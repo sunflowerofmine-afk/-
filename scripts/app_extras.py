@@ -114,7 +114,9 @@ def theme_flow(day_rows: list[dict], members: dict, day8: str, quotes: dict | No
         "themes": [{"theme": th, "eok": round(totals[th]),
                     "series": [round(grid[th].get(b, 0.0)) for b in seen],
                     "leaders": [x[1] for x in sorted(leaders[th], reverse=True)[:3]],
-                    "members": [x[2] for x in sorted(leaders[th], reverse=True)[:8]]} for th in top_themes],
+                    "members": [x[2] for x in sorted(leaders[th], reverse=True)[:8]],
+                    # 카드 3단계 목록용 — 한 테마에만 배정하지 않은 전체 소속(거래대금 상위 안). 11-30 삼현이 로봇 목록에서 빠진 문제
+                    "all_members": [c for c in sorted(day_tot, key=lambda c: -day_tot[c]) if th in code_themes.get(c, [])][:10]} for th in top_themes],
         "times": [f"{b[:2]}:{b[2:]}" for b in seen],
     }
 
