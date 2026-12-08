@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import html
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -53,44 +54,164 @@ def _minute_tv(code: str, day8: str) -> dict[str, float]:
     return out
 
 
-def theme_flow(day_rows: list[dict], members: dict, day8: str, quotes: dict | None = None, n: int = 150) -> dict | None:
+def _family(name: str) -> str:
+    """세부 테마를 계열로 묶는다 — '2차전지(전고체)'·'2차전지(나트륨이온)' → '2차전지', '보안주(정보)' → '보안주'.
+    2026-12-08 사용자 지적: 세부 테마로 쪼개져 2차전지 돈이 흩어지고, 괄호를 뗀 이름이 다른 테마로 읽혔다."""
+    return name.split("(")[0].strip() or name
+
+
+# 기사 제목·문단에서 테마를 알아보는 말. 테마 이름에서 자동으로 만들고(아래 _keywords), 이름과 기사 말이 다른 것만 여기 적는다.
+_NEWS_SYN = {
+    "2차전지": ("이차전지", "배터리", "양극재"),
+    "보안주": ("보안", "해킹", "사이버"),
+    "양자암호/양자컴퓨팅": ("양자", "PQC"),
+    "피지컬 AI/휴머노이드 로봇": ("휴머노이드", "피지컬 AI"),
+    "원자력발전": ("원전",),
+    "방위산업/전쟁 및 테러": ("방산",),
+    "AI 챗봇": ("AI 에이전트", "생성형 AI", "생성형AI"),
+}
+_NEWS_SKIP = {"인공지능", "여름", "겨울", "김밥", "광고", "미디어", "은행", "증권", "일자리", "농업", "수산", "사료", "IT 대표", "S7", "NI"}
+# 여러 테마에 걸린 대형주의 대표 계열 — 기사로 못 가를 때만 쓴다. 규칙(계열 강도)으로는 그날 센 쪽에 끌려간다
+# (12-08 삼성전기 = 2차전지가 강해서 전고체로, 자신은 +0.94%). 늘릴 때는 사용자 확인 후.
+_PRIMARY = {"009150": "반도체 기판"}
+# 기사에 다른 이름으로 나오는 종목(정식 이름 → 기사 이름)
+_NEWS_ALIAS = {"삼성에스디에스": ("삼성SDS",), "LG씨엔에스": ("LG CNS",), "에스케이": ("SK",)}
+
+
+def _keywords(fam: str) -> tuple[str, ...]:
+    ks = [k.strip() for k in fam.split("/") if k.strip()]
+    ks = [k[:-1] if k.endswith("주") and len(k) > 2 else k for k in ks]
+    return tuple(k for k in ks + list(_NEWS_SYN.get(fam, ())) if len(k) >= 2 and k not in _NEWS_SKIP)
+
+
+def _article_text(oid: str, aid: str) -> str:
+    r = requests.get(f"https://n.news.naver.com/mnews/article/{oid}/{aid}", headers=UA, timeout=8)
+    r.raise_for_status()
+    m = re.search(r'id="dic_area"[^>]*>(.*?)</article>', r.text, re.S)
+    s = re.sub(r"<br\s*/?>", "\n", m.group(1)) if m else ""
+    return html.unescape(re.sub(r"<[^>]+>", "", s))
+
+
+def _stock_news(code: str, since12: str) -> list[tuple[str, str, str]]:
+    """since12(YYYYMMDDHHMM) 이후 종목 뉴스 — 직전 거래일 15:30부터(밤사이 재료가 그날 움직임을 만든다, 시뮬레이터 뉴스 창과 같은 기준)."""
+    r = requests.get(f"https://m.stock.naver.com/api/news/stock/{code}", params={"pageSize": 20, "page": 1}, headers=UA, timeout=8)
+    r.raise_for_status()
+    return [(it["officeId"], it["articleId"], html.unescape(it.get("title", "")))
+            for g in r.json() for it in g.get("items", []) if str(it.get("datetime", ""))[:12] >= since12]
+
+
+def news_tags(rows: list[dict], fams: dict[str, set], day8: str, n_anchor: int = 40, max_articles: int = 120) -> dict[str, dict]:
+    """그날 기사에서 종목이 어느 테마로 불렸나. 기사 문단(없으면 제목)에 테마 말이 있고 같은 문단·제목에 종목 이름이 나오면 한 표.
+    그 종목 자신의 뉴스 목록에 걸린 기사는 이름이 달라도(삼성SDS 등) 제목의 테마에 한 표. 반환: 코드 → {계열: 표}.
+    네이버 테마 목록은 몇 년 전 묶음까지 섞여 있어 그날 시장이 붙인 이름과 다르다(2026-12-08 에스피소프트 = 딥페이크로 분류, 기사는 보안주)."""
+    kw = {f: _keywords(f) for f in fams}
+    kw = {f: k for f, k in kw.items() if k}
+    names = {r["code"]: r["name"] for r in rows}
+    pats = []
+    for c, nm in names.items():
+        for a in (nm, *_NEWS_ALIAS.get(nm, ())):
+            if len(a) >= 2:
+                pats.append((len(a), a, c))
+    pats.sort(reverse=True)                # 긴 이름부터 — 'SK스퀘어'를 'SK'보다 먼저 지운다
+
+    def mentioned(text: str) -> set[str]:
+        out = set()
+        for _, a, c in pats:
+            rx = r"(?<![가-힣A-Za-z0-9])" + re.escape(a) + r"(?![A-Za-z0-9])"
+            if re.search(rx, text):
+                out.add(c)
+                text = re.sub(rx, " ", text)
+        return out
+
+    def themes_in(text: str) -> list[str]:
+        return [f for f, ks in kw.items() if any(k in text for k in ks)]
+
+    from scripts.market_calendar import get_prev_trading_day
+    since = (get_prev_trading_day(day8) or day8) + "1530"
+    anchors = [r["code"] for r in rows[:n_anchor]]
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        lists = dict(zip(anchors, ex.map(lambda c: _safe(_stock_news, c, since) or [], anchors)))
+    arts: dict[tuple[str, str], dict] = {}
+    for c, items in lists.items():
+        for oid, aid, title in items:
+            arts.setdefault((oid, aid), {"title": title, "anchors": set()})["anchors"].add(c)
+    keys = [k for k, v in arts.items() if themes_in(v["title"]) or len(v["anchors"]) > 1][:max_articles]
+    keys += [k for k in arts if k not in keys][:max(0, max_articles - len(keys))]
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        bodies = dict(zip(keys, ex.map(lambda k: _safe(_article_text, *k) or "", keys)))
+    votes: dict[str, dict[str, float]] = {}
+
+    def vote(codes, ths, w=1.0):
+        if not ths:
+            return
+        for c in codes:
+            mine = [th for th in ths if c in fams.get(th, ())]   # 네이버 소속 계열 안에서만 — 해킹 기사에 나온 현대차·LG에너지솔루션이 보안주로 끌려가지 않게
+            for th in mine:
+                votes.setdefault(c, {})[th] = votes.setdefault(c, {}).get(th, 0.0) + w / len(mine)
+
+    for k, a in arts.items():
+        t_th = themes_in(a["title"])
+        vote(a["anchors"] | mentioned(a["title"]), t_th)
+        for para in re.split(r"\n+", bodies.get(k, "")):
+            cs = mentioned(para)
+            if cs:
+                vote(cs, themes_in(para) or t_th, 0.5)
+    return votes
+
+
+def theme_flow(day_rows: list[dict], members: dict, day8: str, quotes: dict | None = None, n: int = 150, use_news: bool = True) -> dict | None:
     if not day_rows or not members:
         return None
     rows = [r for r in day_rows if r["code"] not in TWO_TOP][:n]
     code_themes: dict[str, list[str]] = {}
+    fam_codes: dict[str, set] = {}
     from scripts.theme_map import _INDEX_LIKE
     for t in members.get("themes", []):
         if any(k in str(t.get("name", "")).lower() for k in _INDEX_LIKE):
             continue                       # 지수·밸류업 같은 지수형 묶음은 테마가 아니다(히트맵과 같은 기준)
         if len(t.get("codes", [])) < 5:
             continue                       # 5종목 미만 묶음은 테마로 보기 어렵다
+        f = _family(t["name"])
         for c in t.get("codes", []):
-            code_themes.setdefault(str(c), []).append(t["name"])
-    # 테마 강도 = 그 시각 구성 종목 전체의 거래대금 가중 평균 등락률. 종목은 자기가 속한 테마 중 가장 강한 곳에 넣는다
-    # (안랩 = 클라우드·보안 중 오늘 같이 오른 보안, 삼성전기 = 자율주행차가 아니라 기판·MLCC 쪽)
-    strength: dict[str, float] = {}
-    if quotes:
-        for t in members.get("themes", []):
-            if t["name"] not in {th for v in code_themes.values() for th in v}:
-                continue
-            w = [(quotes[c]["tv"], quotes[c]["chg"]) for c in map(str, t["codes"]) if c in quotes and quotes[c].get("tv")]
-            tot = sum(x for x, _ in w)
-            strength[t["name"]] = sum(x * y for x, y in w) / tot if tot else -99.0
+            fam_codes.setdefault(f, set()).add(str(c))
+            if f not in code_themes.setdefault(str(c), []):
+                code_themes[str(c)].append(f)
+    # 1) 그날 기사가 부른 이름(news_tags)이 있으면 그것. 2) 없으면 계열 강도 = 구성 종목의 거래대금 가중 평균 등락률,
+    #    단 그 종목 자신은 빼고 잰다 — 넣으면 작은 테마에서 자기 +30%가 강도를 만들어 '혼자 1위'가 된다(12-08 딥페이크 = 에스피소프트).
+    def strength(f: str, me: str) -> float:
+        w = [(quotes[c]["tv"], quotes[c]["chg"]) for c in fam_codes.get(f, ()) if c != me and c in quotes and quotes[c].get("tv")]
+        tot = sum(x for x, _ in w)
+        return sum(x * y for x, y in w) / tot if tot else -99.0
     rows = [r for r in rows if r["code"] in code_themes]
     with ThreadPoolExecutor(max_workers=8) as ex:
         per = dict(zip([r["code"] for r in rows], ex.map(lambda r: _safe(_minute_tv, r["code"], day8), rows)))
     day_tot = {c: sum(v.values()) for c, v in per.items() if v}
-    # 테마 하루 합(겹침 포함)으로 순서를 정하고, 종목은 그 순서에서 처음 만나는 테마 하나에만
+    news: dict[str, dict[str, float]] = {}
+    if use_news:
+        try:
+            news = news_tags(rows, fam_codes, day8)
+        except Exception as e:
+            logger.warning(f"테마 뉴스 분류 실패(계열 강도로만 나눔): {e}")
     theme_sum: dict[str, float] = {}
     for c, tot in day_tot.items():
         for th in code_themes[c]:
             theme_sum[th] = theme_sum.get(th, 0.0) + tot
-    if strength:
-        assign = {c: max(code_themes[c], key=lambda th: strength.get(th, -99.0)) for c in day_tot}
-    else:
-        order = sorted(theme_sum, key=lambda x: -theme_sum[x])
-        rank = {th: i for i, th in enumerate(order)}
-        assign = {c: min(code_themes[c], key=lambda th: rank.get(th, 1e9)) for c in day_tot}
+    order = sorted(theme_sum, key=lambda x: -theme_sum[x])
+    rank = {th: i for i, th in enumerate(order)}
+    assign, by_news = {}, {}
+    for c in day_tot:
+        v = news.get(c) or {}
+        if _PRIMARY.get(c) in code_themes[c] and (not v or max(v.values()) < 3.0):
+            assign[c] = _PRIMARY[c]        # 대표 계열이 정해진 대형주는 기사 세 건 분량 이상이 다른 이름을 붙여야 옮긴다(시황 기사에 이름만 섞여 나오는 일이 잦다)
+        elif v and max(v.values()) >= 1.0:   # 기사 한 건 이상 분량(제목 1표 또는 문단 2표)
+            best = max(v.values())
+            tied = [f for f, x in v.items() if x == best]
+            assign[c] = max(tied, key=lambda f: strength(f, c)) if quotes else tied[0]
+            by_news[c] = assign[c]
+        elif quotes:
+            assign[c] = max(code_themes[c], key=lambda f: strength(f, c))
+        else:
+            assign[c] = min(code_themes[c], key=lambda th: rank.get(th, 1e9))
     names = {r["code"]: r["name"] for r in rows}
     grid: dict[str, dict[str, float]] = {}
     leaders: dict[str, list[tuple[float, str]]] = {}
@@ -109,14 +230,15 @@ def theme_flow(day_rows: list[dict], members: dict, day8: str, quotes: dict | No
         buckets.append({"t": f"{b[:2]}:{b[2:]}", "top": [{"theme": th, "eok": round(grid[th].get(b, 0.0)),
                                                            "share": round(grid[th].get(b, 0.0) / tot_b * 100, 1)} for th in best]})
     return {
-        "basis": "투탑 뺀 거래대금 상위 %d종목 · KRX 1분봉 · 종목은 그날 가장 강한 소속 테마 하나에만" % len(rows),
+        "basis": "투탑 뺀 거래대금 상위 %d종목 · KRX 1분봉 · 종목은 테마 하나에만(그날 기사 분류 %d종목, 나머지는 소속 계열 중 강한 곳)" % (len(rows), len(by_news)),
+        "news_tags": {c: {"theme": f, "votes": round(max(news[c].values()), 1)} for c, f in by_news.items()},   # 사후 대조용
         "buckets": buckets,
         "themes": [{"theme": th, "eok": round(totals[th]),
                     "series": [round(grid[th].get(b, 0.0)) for b in seen],
                     "leaders": [x[1] for x in sorted(leaders[th], reverse=True)[:3]],
                     "members": [x[2] for x in sorted(leaders[th], reverse=True)[:8]],
                     # 카드 3단계 목록용 — 한 테마에만 배정하지 않은 전체 소속(거래대금 상위 안). 11-30 삼현이 로봇 목록에서 빠진 문제
-                    "all_members": [c for c in sorted(day_tot, key=lambda c: -day_tot[c]) if th in code_themes.get(c, [])][:10]} for th in top_themes],
+                    "all_members": [c for c in sorted(day_tot, key=lambda c: -day_tot[c]) if th in code_themes.get(c, []) or by_news.get(c) == th][:10]} for th in top_themes],
         "times": [f"{b[:2]}:{b[2:]}" for b in seen],
     }
 
