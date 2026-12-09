@@ -27,6 +27,18 @@ logger = logging.getLogger(__name__)
 _DAY_KO = ["월", "화", "수", "목", "금", "토", "일"]
 _SEMI = {"마이크론": "MU", "샌디스크": "SNDK", "SKHY": "SKHY", "엔비디아": "NVDA", "TSMC": "TSM", "AMD": "AMD",
          "테슬라": "TSLA", "이튼": "ETN", "EWY": "EWY"}
+# 밤사이 그래프(2026-12-10 사용자 "최신성을 반영하지 못하는거 같애 … 밤사이 흐름을 보여주는 선형 그래프로").
+# 예전 숫자는 미국 '전일 종가 대비'라 한국 장중에 이미 반영된 움직임이 섞였다 — 12-10 나스닥 선물 카드 +0.80% vs 한국 마감 뒤 +1.89%,
+# WTI -0.34% vs +0.34%(부호 반대), 달러/원은 하나은행 고시라 밤새 0.0%.
+# 기준 두 가지: 24시간 도는 선물·유가·환율 = 한국 마감(직전 거래일 15:30) 때 가격 대비.
+# 미국 종목·지수 = 미국 전일 정규장 종가 대비(지금 값은 시간외 포함). 15:30에 거래가 없어 '15:30 직전 가격'을 쓰면
+# 10:00(한국 장중) 애프터 마지막 체결이 기준이 돼 한국 장중 움직임이 두 번 들어간다(12-04 SKHY -9.05%로 시험에서 확인).
+_NIGHT = [("나스닥 선물", "NQ=F"),
+          ("S&P 선물", "ES=F"), ("다우 선물", "YM=F"), ("WTI", "CL=F"), ("달러/원", "KRW=X"),
+          ("필라 반도체", "^SOX"), ("EWY", "EWY"), ("VIX", "^VIX"), ("SKHY", "SKHY"),
+          ("마이크론", "MU"), ("샌디스크", "SNDK"), ("엔비디아", "NVDA"), ("TSMC", "TSM"),
+          ("AMD", "AMD"), ("테슬라", "TSLA"), ("이튼", "ETN")]
+_ROUND_CLOCK = {"NQ=F", "ES=F", "YM=F", "CL=F", "KRW=X"}   # 15:30에도 거래되는 것
 
 
 def _sign(v: float) -> str:
@@ -70,6 +82,58 @@ def _semi_moves() -> dict[str, float]:
     return out
 
 
+def _night_base() -> datetime:
+    """직전 거래일 15:30 KST — 한국 정규장이 본 마지막 시각. 아침(개장 전)에만 맞는 기준이다."""
+    from scripts.fetch_events import KST
+    from scripts.market_calendar import get_prev_trading_day
+    now = datetime.now(KST)
+    d8 = get_prev_trading_day(now.strftime("%Y%m%d"))
+    return datetime.strptime(d8, "%Y%m%d").replace(hour=15, minute=30, tzinfo=KST)
+
+
+def _overnight() -> dict:
+    """한국 마감 뒤 5분봉. {"base", "series": {라벨: {"t", "pct", "px"}}, "us": [(정규장 시작, 끝)]}.
+    % 기준은 _NIGHT 주석. 받은 게 하나도 없으면 빈 dict — 카드는 예전 숫자 칸으로 돌아간다."""
+    try:
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+        import yfinance as yf
+        base = _night_base()
+        days = max(5, (datetime.now(base.tzinfo) - base).days + 3)
+        df = yf.download([s for _, s in _NIGHT], period=f"{days}d", interval="5m", prepost=True,
+                         group_by="ticker", progress=False, threads=True)
+        idx = df.index.tz_convert(base.tzinfo)
+        daily = yf.download([s for _, s in _NIGHT if s not in _ROUND_CLOCK], period=f"{days + 5}d", interval="1d",
+                            group_by="ticker", progress=False, threads=True)
+        us_day = base.astimezone(ZoneInfo("America/New_York")).date()   # 15:30 KST의 미국 날짜 — 그 전날까지가 '전일 종가'
+        series = {}
+        for label, sym in _NIGHT:
+            if sym not in df.columns.get_level_values(0):
+                continue
+            c = df[sym]["Close"].set_axis(idx).dropna()
+            after = c[c.index > base]
+            if sym in _ROUND_CLOCK:
+                ref = c[c.index <= base]
+            else:
+                dc = daily[sym]["Close"].dropna() if sym in daily.columns.get_level_values(0) else c.iloc[:0]
+                ref = dc[[x.date() < us_day for x in dc.index]]
+            if ref.empty or after.empty:
+                continue
+            b = float(ref.iloc[-1])
+            series[label] = {"t": [x.to_pydatetime() for x in after.index],
+                             "pct": [(float(v) / b - 1) * 100 for v in after], "px": float(after.iloc[-1])}
+        us = []   # 미국 정규장 = 필라 반도체 지수가 계산된 구간(지수는 정규장에만 움직인다), 미국 날짜별
+        for t in (series.get("필라 반도체") or {}).get("t", []):
+            if us and t - us[-1][1] <= timedelta(minutes=30):
+                us[-1][1] = t
+            else:
+                us.append([t, t])
+        return {"base": base, "series": series, "us": [tuple(x) for x in us]} if series else {}
+    except Exception as e:
+        logger.warning(f"밤사이 분봉 실패 — 예전 숫자 칸으로 (무시): {e}")
+        return {}
+
+
 def _gap_extra() -> dict:
     """나스닥 선물(07:40 현재)·WTI·달러/원 — 준돌 장전 4대 매크로 ①③. 실패한 값은 빠진다."""
     out: dict = {}
@@ -106,8 +170,9 @@ def _kst_txt(t) -> str:
     return f"{t.month:02d}/{t.day:02d}({_DAY_KO[t.weekday()]}) {t:%H:%M}"
 
 
-def _events_data() -> tuple[list, list, bool] | None:
-    """(발표된 실적, [(시각, 문구)] 일정, 지표 일정 실패 여부). 전체 실패면 None."""
+def _events_data() -> tuple[list, list, bool, list] | None:
+    """(발표된 실적, [(시각, 문구)] 일정, 지표 일정 실패 여부, [(시각, 짧은 이름)] 한국 마감 뒤 지난 일). 전체 실패면 None.
+    지난 일은 밤사이 그래프에 세로선으로 찍는다 — 같은 지표 피드를 한 번만 부른다(429)."""
     try:
         from datetime import timedelta
         from scripts.fetch_events import _COUNTRY_KO, KST, earnings, ko_num, ko_title, macro_events
@@ -119,7 +184,11 @@ def _events_data() -> tuple[list, list, bool] | None:
         since = at0740(get_prev_trading_day(today8) or (now - timedelta(days=1)).strftime("%Y%m%d"))
         until = at0740(get_next_trading_day(today8) or (now + timedelta(days=1)).strftime("%Y%m%d"))
         done, todo = earnings(since, until)
-        macro = macro_events(until)
+        kr_close = since.replace(hour=15, minute=30)
+        macro_all = macro_events(until, since=kr_close)
+        macro = None if macro_all is None else [m for m in macro_all if m["when"] >= now]
+        marks = [(m["when"], ko_title(m["title"])) for m in macro_all or [] if m["when"] < now and m["country"] == "USD"]
+        marks += [(e["when"], f"{e['name']} 실적") for e in done if e["when"] >= kr_close]
     except Exception as e:
         logger.warning(f"이벤트 블록 생성 실패 (무시): {e}")
         return None
@@ -127,7 +196,7 @@ def _events_data() -> tuple[list, list, bool] | None:
                          + (f", 예상 EPS {e['est']:.2f})" if e["est"] is not None else ")")) for e in todo]
     sched += [(m["when"], f"[{_COUNTRY_KO.get(m['country'], m['country'])}] {ko_title(m['title'])}"
                           + (f" 예상 {ko_num(m['forecast'])} · 이전 {ko_num(m['previous'])}" if m["forecast"] else "")) for m in macro or []]
-    return done, sorted(sched, key=lambda x: x[0]), macro is None
+    return done, sorted(sched, key=lambda x: x[0]), macro is None, sorted(marks, key=lambda x: x[0])
 
 
 def _eps_txt(e: dict) -> str:
@@ -140,7 +209,7 @@ def _events_section() -> str:
     ev = _events_data()
     if ev is None:
         return ""
-    done, sched, macro_failed = ev
+    done, sched, macro_failed, _ = ev
     if not (done or sched):
         return "<b>📌 굵직한 이벤트</b> 지표 일정 조회 실패" if macro_failed else ""
     lines = ["<b>📌 굵직한 이벤트</b>"]
@@ -246,15 +315,21 @@ def collect() -> dict:
     """카드에 넣을 값 전부. 조회가 실패한 값은 비어 있고 카드에 '-'로 나온다."""
     from scripts.fetch_us_market import fetch_indices
     pre_open = _is_pre_open()
-    d: dict = {"now": datetime.now(), "pre_open": pre_open}
-    d.update(_gap_extra())
-    idx = fetch_indices()
-    for key, name in (("nasdaq", "나스닥"), ("sp500", "S&P500"), ("dow", "다우"), ("sox", "필라델피아반도체")):
-        d[key] = (idx.get(name) or {}).get("chg_pct")
-    semi = _semi_moves()
-    d["EWY"] = semi.get("EWY")
-    d["stocks"] = [(k, semi.get(k)) for k in _SEMI if k != "EWY"]
-    done, sched, failed = _events_data() or ([], [], True)
+    d: dict = {"now": datetime.now(), "pre_open": pre_open, "night": _overnight()}
+    ns = (d["night"] or {}).get("series") or {}
+    if "나스닥 선물" in ns:
+        d["nq_fut"] = ns["나스닥 선물"]["pct"][-1]
+        d["wti_pct"] = ns["WTI"]["pct"][-1] if "WTI" in ns else None
+    else:   # 분봉을 못 받으면 예전 '전일 종가 대비' 숫자 칸
+        d["night"] = {}
+        d.update(_gap_extra())
+        idx = fetch_indices()
+        for key, name in (("nasdaq", "나스닥"), ("sp500", "S&P500"), ("dow", "다우"), ("sox", "필라델피아반도체")):
+            d[key] = (idx.get(name) or {}).get("chg_pct")
+        semi = _semi_moves()
+        d["EWY"] = semi.get("EWY")
+        d["stocks"] = [(k, semi.get(k)) for k in _SEMI if k != "EWY"]
+    done, sched, failed, d["marks"] = _events_data() or ([], [], True, [])
     d["done"] = [f"{e['name']} {_eps_txt(e)}" + (f" · {e['move_label']} {_sign(e['move'])}" if e.get("move") is not None else "")
                  for e in done]
     d["sched"] = [f"{_kst_txt(t)} {txt}" for t, txt in sched]
@@ -267,7 +342,7 @@ def caption(d: dict) -> str:
     """알림 미리보기에 뜨는 한 줄 — 사진을 열기 전에 갭 방향과 보유 여부를 본다."""
     parts = []
     if d.get("nq_fut") is not None:
-        parts.append(f"나스닥 선물 {_sign(d['nq_fut'])}")
+        parts.append(f"나스닥 선물 {_sign(d['nq_fut'])}" + ("(한국 마감 대비)" if d.get("night") else ""))
     if d.get("wti_pct") is not None:
         parts.append(f"WTI {_sign(d['wti_pct'])}")
     parts.append(f"보유 {len(d['pos'])}건" if d.get("pos") else "보유 없음")

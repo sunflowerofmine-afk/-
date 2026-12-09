@@ -295,6 +295,19 @@ def _check_morning(verbose: bool) -> list[str]:
                 "pos": [{"head": "하이닉스  매수가 1,479,000 · 2주", "lines": ["손절가 1,449,420 (매수가 대비 -2.0%)"]}]}
         for v in (full, {"now": full["now"], "pre_open": True}):     # 값이 다 비어도 그려져야 한다
             assert build_morning(v, out / "m.png").exists(), "아침 카드 없음"
+        # 밤사이 그래프(2026-12-10) — 칸 일부 없음 · 점 하나짜리 · 0만 있는 선 · 지난 일 세로선
+        import math
+        from datetime import timedelta
+        from scripts.fetch_events import KST
+        base = datetime(2026, 11, 4, 15, 30, tzinfo=KST)
+        tt = [base + timedelta(minutes=5 * i) for i in range(1, 194)]
+        night = {"base": base, "us": [(tt[95], tt[173])], "series": {
+            "나스닥 선물": {"t": tt, "pct": [math.sin(i / 20) * 1.5 for i in range(len(tt))], "px": 26000.0},
+            "WTI": {"t": tt, "pct": [0.0] * len(tt), "px": 82.0},
+            "SKHY": {"t": tt[30:31], "pct": [-2.0], "px": 120.0}}}
+        nv = dict(full, night=night, marks=[(tt[150], "FOMC 성명"), (tt[150], "미국 기준금리 결정"), (tt[170], "브로드컴 실적")])
+        assert build_morning(nv, out / "n.png").exists(), "아침 카드(밤사이 그래프) 없음"
+        assert "한국 마감" in mb.caption(dict(nv, nq_fut=1.2)), "아침 설명글 기준 표시 없음"
     except Exception as e:
         fails.append(f"[아침] {e}")
         if verbose:

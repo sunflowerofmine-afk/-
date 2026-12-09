@@ -209,10 +209,11 @@ def earnings(since: datetime, until: datetime) -> tuple[list[dict], list[dict]]:
 
 # ── 지표 일정 ───────────────────────────────────────────
 
-def macro_events(until: datetime) -> list[dict] | None:
-    """지금부터 until까지 영향도 High 일정. 이번 주 일정을 못 받으면 None(1시간에 여러 번 부르면 429로 막힌다)."""
+def macro_events(until: datetime, since: datetime | None = None) -> list[dict] | None:
+    """since(기본 지금)부터 until까지 영향도 High 일정. 이번 주 일정을 못 받으면 None(1시간에 여러 번 부르면 429로 막힌다).
+    아침 카드는 since=한국 마감으로 한 번만 불러 지난 것(밤사이 그래프 표시)과 남은 것(일정)을 나눈다."""
     import requests
-    now = datetime.now(KST)
+    now = since or datetime.now(KST)
     out = []
     try:
         for e in requests.get(_FF_FEED, timeout=10, headers={"User-Agent": "Mozilla/5.0"}).json():
