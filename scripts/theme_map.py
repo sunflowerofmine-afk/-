@@ -161,7 +161,7 @@ if __name__ == "__main__":
 # 주식시장 히트맵 형식: 테마 박스 안에 종목 박스, 크기 = 종목 KRX 거래대금, 색 = 등락률.
 # 테마를 거래대금 순으로만 뽑으면 삼성전자·SK하이닉스가 들어간 테마가 상위를 다 차지한다(10-23 견본 실측)
 # → 투탑은 맨 위 띠로 따로 두고, 아래는 투탑을 뺀 나머지로 거래대금이 큰 테마를 고른다.
-# 한 종목이 여러 테마에 있으면 테마 등락률이 자기 등락률과 가장 가까운 테마 한 곳에만 둔다. 구성 종목은 아침에 저장한 파일(theme_members),
+# 한 종목이 여러 테마에 있으면 같은 칸 종목들과 다른 테마를 가장 많이 같이 가진 테마 한 곳에만 둔다(2026-12-11). 구성 종목은 아침에 저장한 파일(theme_members),
 # 등락률·거래대금은 그 시각 전 종목 시세 — 그 자리에서 구성 종목을 받으면 1분 넘게 늦는다.
 HEAT_THEMES    = 8
 HEAT_STOCKS    = 6
@@ -214,9 +214,15 @@ def select_heat_groups(themes: list[dict], members: dict, quotes: dict) -> list[
     # 1단계 테마 고르기 — 크기는 '가장 큰 한 종목을 뺀' 거래대금 합. 한 종목이 테마를 끌고 들어오는 것을 막는다
     # (10-27: 삼성전기 하나 때문에 자율주행차가 뽑히고 삼성전기를 가져갔다).
     # 이미 고른 테마의 상위 종목은 다음 테마 크기에서 뺀다 — 같은 종목 묶음이 이름만 바꿔 여러 번 뽑히지 않게.
-    # 2단계 종목 배치 — 여러 고른 테마에 걸친 종목은 테마 전체 등락률이 자기 등락률과 가장 가까운 곳에 둔다.
-    # 같이 움직였다는 증거가 아니라 표시 위치를 정하는 규칙이다. 테마 등락률이 없으면 등락률 있는 테마가 우선, 둘 다 없으면 먼저 고른 테마.
+    # 2단계 종목 배치 — 여러 고른 테마에 걸친 종목은 속한 테마 묶음이 그 칸 상위 종목들과 가장 많이 겹치는 칸에 둔다
+    # (테마 묶음 자카드의 평균, 같으면 먼저 고른 테마). 가격과 무관하게 '어느 칸 종목인가'로 정한다.
+    # 10-27부터 쓰던 '테마 등락률이 자기 등락률과 가장 가까운 곳'은 테마와 따로 움직인 날 엉뚱한 칸에 넣었다
+    # (12-11 14:20: 로봇 테마 -0.5% · 삼현 -1.9% → 방산 -2.1% 칸 맨 위, 현대차·LG전자 → 전기차 칸, 재현).
     # 배치 뒤 2종목 미만이 된 테마는 빼고 다음 후보로 다시 고른다(GPT 검토 10-27).
+    tags: dict[str, set] = {}
+    for t in cand:
+        for c in members[t["no"]]:
+            tags.setdefault(c, set()).add(t["no"])
     banned: set[str] = set()
     for _ in range(len(cand) + 1):
         picked: list[dict] = []
@@ -236,14 +242,20 @@ def select_heat_groups(themes: list[dict], members: dict, quotes: dict) -> list[
             picked.append(t)
             taken.update(r["code"] for r in rows[:HEAT_STOCKS])
 
-        def dist(t, r):
-            return float("inf") if t.get("chg") is None else abs(t["chg"] - r["chg"])
+        peers = {t["no"]: sorted(mem[t["no"]], key=lambda r: -r["tv"])[:HEAT_STOCKS + 1] for t in picked}
+
+        def fit(t, r):
+            a = tags.get(r["code"], set())
+            ps = [p for p in peers[t["no"]] if p["code"] != r["code"]][:HEAT_STOCKS]
+            if not a or not ps:
+                return 0.0
+            return sum(len(a & (b := tags.get(p["code"], set()))) / len(a | b) for p in ps) / len(ps)
 
         home: dict[str, str] = {}
         for t in picked:
             for r in mem[t["no"]]:
                 cur = next((p for p in picked if p["no"] == home.get(r["code"])), None)
-                if cur is None or dist(t, r) < dist(cur, r):
+                if cur is None or fit(t, r) > fit(cur, r):
                     home[r["code"]] = t["no"]
         out = []
         for t in picked:
@@ -319,7 +331,7 @@ def render_heatmap(groups: list[dict], out_path: Path, title: str, basis: str) -
     ax.text(100, -1.2, f"투탑을 뺀 거래대금이 큰 테마 {len(rest)}개(가장 큰 한 종목 제외하고 잼) · 테마마다 상위 {HEAT_STOCKS}종목 · "
                        f"크기 = 종목 KRX 거래대금 · 색 = 등락률({basis})",
             ha="right", va="top", fontsize=8, fontproperties=fp, color="#555", clip_on=False)
-    ax.text(100, -4.2, "한 종목은 등락률이 가장 비슷한 테마 한 곳에만 둔다(네이버 분류 기준, 등락 원인 아님) · "
+    ax.text(100, -4.2, "한 종목은 같은 칸 종목들과 테마가 가장 많이 겹치는 한 곳에만 둔다(네이버 분류 기준) · "
                        "테마 이름 옆 숫자는 네이버 테마 전체 등락률·오른/내린 종목 수",
             ha="right", va="top", fontsize=8, fontproperties=fp, color="#555", clip_on=False)
     plt.tight_layout()

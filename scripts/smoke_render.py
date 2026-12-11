@@ -424,6 +424,21 @@ def _check_theme_heatmap(verbose: bool) -> list[str]:
         codes = [s["code"] for x in g[1:] for s in x["stocks"]]
         if len(codes) != len(set(codes)) or "005930" in codes:
             fails.append("[테마 히트맵] 한 종목이 두 테마에 들어갔거나 투탑이 아래 지도에 들어감")
+        # 12-11 재발 방지: 테마와 따로 움직인 종목도 '어느 칸 종목인가'로 둔다 — 등락률만 가까운 엉뚱한 칸 금지
+        # (로봇 -0.5% · 삼현 -1.9% → 방산 -2.1% 칸에 들어갔던 일)
+        th2 = [{"no": "r", "name": "로봇", "changeRate": -0.5}, {"no": "h", "name": "휴머노이드", "changeRate": -0.4},
+               {"no": "d", "name": "방산", "changeRate": -2.1}, {"no": "s", "name": "조선", "changeRate": -2.0}]
+        q2 = {"777777": {"name": "삼현형", "chg": -1.9, "tv": 900.0}}
+        m2 = {"r": ["777777"], "h": ["777777"], "d": ["777777"], "s": []}
+        for k, pair, chg in (("r", "h", 3.0), ("d", "s", -3.0)):
+            for j in range(5):
+                q2[f"{k}{j}"] = {"name": f"{k}{j}", "chg": chg, "tv": 500.0 - j}
+                m2[k].append(f"{k}{j}")
+                m2[pair].append(f"{k}{j}")
+        home2 = next((x["name"] for x in tm.select_heat_groups(th2, m2, q2)   # 투탑 없는 가짜 시세라 띠도 없다
+                      for s in x["stocks"] if s["code"] == "777777"), None)
+        if home2 not in ("로봇", "휴머노이드"):
+            fails.append(f"[테마 히트맵] 여러 테마 종목 배치 이상: 삼현형 → {home2}")
         p = tm.render_heatmap(g, Path(tempfile.mkdtemp()) / "heat.png", "스모크", "스모크")
         if not p or not p.exists():
             fails.append("[테마 히트맵] 렌더 실패")
