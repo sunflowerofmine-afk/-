@@ -100,7 +100,10 @@ def _fetch_quote(code: str) -> dict:
         out["integrated_open"] = _to_int(ip.get("openPrice"))
         om = d.get("overMarketPriceInfo")
         if om:
-            out["nxt_eligible"] = (om.get("tradeStopType") or {}).get("name", "TRADING") == "TRADING"
+            # 2026-12-14 안랩·카페24: tradeStopType은 TRADING인데 tradableStatus=stop(competitiveTradeUnavailable)
+            # — 그날 NXT 체결 0건이었다. 카드 7이 '-'(거래 가능, 상위 100 밖)로 보였다.
+            out["nxt_eligible"] = ((om.get("tradeStopType") or {}).get("name", "TRADING") == "TRADING"
+                                   and om.get("tradableStatus") != "stop")
             out["nxt_price"] = _to_int(om.get("overPrice"))
             out["session"] = f'{om.get("tradingSessionType")}/{om.get("overMarketStatus")}'
     except Exception as e:

@@ -572,7 +572,7 @@ def _card7(d, x, out, stamp):
         else:
             c.text(80, y, _tv(nx) if nx > 0 else ("미확인" if ok is None else "-"), size=10.5, color=INK if nx > 0 else SUB)
     y += 8
-    c.text(3, y, "거래 불가 = 네이버에 NXT 시세 없음 또는 거래정지  ·  - = 거래 가능, 시장별 거래대금 상위 100 밖", size=8.5, color=SUB)
+    c.text(3, y, "거래 불가 = 네이버에 NXT 시세 없음·거래정지·경쟁매매 불가  ·  - = 거래 가능, 시장별 거래대금 상위 100 밖", size=8.5, color=SUB)
     nd = d.get("next_day")
     if nd:
         y += 5
