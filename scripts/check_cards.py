@@ -274,7 +274,8 @@ def collect_extra(d: dict) -> dict:
 # ── 그리기 ──────────────────────────────────────────────────────────────
 def _stamp(d: dict, x: dict) -> str:
     now: datetime = d["now"]
-    return f"{now.month:02d}/{now.day:02d}({_WD[now.weekday()]}) {x['time']} 기준 · 마감 전 잠정 · 네이버 · 판정 칸 없음"
+    # 2026-12-16 사용자: '마감 전 잠정'·'판정 칸 없음'은 헷갈린다 — 출처와 시각만
+    return f"네이버 {now.month:02d}/{now.day:02d}({_WD[now.weekday()]}) {x['time']} 기준"
 
 
 def _head(c, no, who, q, src):
@@ -664,4 +665,4 @@ def build_review(name: str, code: str, practice: bool, out: Path) -> Path | None
             c.text(97, y, a, size=10, color=SUB, ha="right")
             y += 6.2
         y += 3
-    return c.save(out, _foot(c, y, "전 거래일 정규장 값(15:35 저장분) · 네이버 일봉 · 판정 칸 없음"))
+    return c.save(out, _foot(c, y, "전 거래일 정규장 값(15:35 저장분) · 네이버 일봉"))
