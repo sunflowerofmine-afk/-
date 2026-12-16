@@ -119,21 +119,30 @@ def send_media_group(paths: list, caption: str = "") -> bool:
     media = [{"type": "photo", "media": f"attach://p{i}"} for i in range(len(paths))]
     if caption:
         media[0]["caption"] = caption[:1024]
-    files = {}
-    try:
-        for i, p in enumerate(paths):
-            files[f"p{i}"] = (Path(str(p)).name, open(p, "rb"), "image/png")
-        resp = requests.post(url, data={"chat_id": chat_id, "media": json.dumps(media)}, files=files, timeout=60)
-        if resp.status_code != 200:
-            logger.error(f"텔레그램 앨범 전송 실패: {resp.status_code} {resp.text[:200]}")
+    # 연결 끊김·5xx·429만 다시 시도 — 2026-12-16 14:23 'Connection reset by peer' 한 번에 앨범 대신 예전 카드가 나갔다
+    import time
+    for attempt in range(1, 4):
+        files = {}
+        try:
+            for i, p in enumerate(paths):
+                files[f"p{i}"] = (Path(str(p)).name, open(p, "rb"), "image/png")
+            resp = requests.post(url, data={"chat_id": chat_id, "media": json.dumps(media)}, files=files, timeout=60)
+            if resp.status_code == 200:
+                return True
+            logger.error(f"텔레그램 앨범 전송 실패({attempt}/3): {resp.status_code} {resp.text[:200]}")
+            if resp.status_code != 429 and resp.status_code < 500:
+                return False
+        except requests.exceptions.RequestException as e:
+            logger.error(f"텔레그램 앨범 전송 예외({attempt}/3): {e}")
+        except Exception as e:
+            logger.error(f"텔레그램 앨범 전송 예외: {e}")
             return False
-        return True
-    except Exception as e:
-        logger.error(f"텔레그램 앨범 전송 예외: {e}")
-        return False
-    finally:
-        for v in files.values():
-            v[1].close()
+        finally:
+            for v in files.values():
+                v[1].close()
+        if attempt < 3:
+            time.sleep(5 * attempt)
+    return False
 
 
 def send_private(text: str, silent: bool = False) -> bool:
