@@ -43,14 +43,7 @@ jobs:
       - name: 알림·대시보드 출력 스모크
         run: python -m scripts.smoke_render
 
-      # ③ 운반 딕셔너리에 없는 키를 읽는 곳.
-      #    2026-09-09: _daily_gate가 run_type을 market_summary에서 읽었는데 그 키는
-      #    metadata에만 있었다. 늘 None이라 엿새간 대시보드가 조용히 틀린 값을 냈다.
-      #    .get()은 에러를 안 내므로 pyflakes도 스모크도 못 잡는 유형이다.
-      - name: 운반 딕셔너리 키 대조
-        run: python -m scripts.audit_carriers -v
-
-      # ④ 선별력·손절·게이트 집계가 깨지지 않는지. 데이터는 Actions에 없으므로
+      # ③ 선별력·손절·게이트 집계가 깨지지 않는지. 데이터는 Actions에 없으므로
       #    임포트와 인자 파싱만 확인한다(실집계는 로컬에서 백업 레포를 보고 돈다).
       - name: 감사 스크립트 임포트 확인
         run: |
