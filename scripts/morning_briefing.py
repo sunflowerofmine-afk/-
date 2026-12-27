@@ -231,7 +231,7 @@ def main():
     logger.info("아침 브리핑 시작")
     from scripts.market_calendar import is_trading_day
     if not is_trading_day(datetime.now().date()):
-        logger.info("비거래일 — 브리핑 생략 (입력 수거는 워크플로가 따로 한다)")
+        logger.info("비거래일 — 브리핑 생략")
         return
     ok = False
     try:

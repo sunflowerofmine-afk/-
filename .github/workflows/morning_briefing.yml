@@ -27,7 +27,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Install Korean font (복기 카드)
+      - name: Install Korean font (아침 카드)
         run: sudo apt-get install -y -qq fonts-nanum > /dev/null
 
       - name: Run morning briefing

@@ -306,7 +306,7 @@ def collect(now: datetime, run_type: str, raw_data: dict[str, pd.DataFrame] | No
             lu_df = ex[ex["등락률"] >= 29.5].nlargest(5, "거래대금")
             d["limit_up"] = int((ex["등락률"] >= 29.5).sum())
             d["limit_up_top"] = [{"name": r["종목명"], "tv_eok": float(r["거래대금"]) / 1e8} for _, r in lu_df.iterrows()]
-            # 점검 카드 4번(14:20)용 — 코드까지. 상장 첫날 구분은 check_cards가 전 거래일 파일로 한다
+            # 점검 카드 상한가 장(14:20)용 — 코드까지. 상장 첫날 구분은 check_cards가 전 거래일 파일로 한다
             d["limit_up_rows"] = [{"code": str(r["종목코드"]), "name": r["종목명"], "chg": float(r["등락률"]),
                                    "tv_eok": float(r["거래대금"]) / 1e8} for _, r in ex[ex["등락률"] >= 29.5].iterrows()]
             total_eok = (d["kospi_tv_eok"] or 0) + (d["kosdaq_tv_eok"] or 0)
@@ -328,6 +328,10 @@ def collect(now: datetime, run_type: str, raw_data: dict[str, pd.DataFrame] | No
                              "total_eok": tot, "krx_eok": krx_eok, "nxt_eok": n_eok})
             rows.sort(key=lambda x: x["total_eok"], reverse=True)
             d["day_top"] = rows[:NXT_TOP_N]
+            # 14:20은 pipeline이 NXT를 합치지 않은 표를 넘겨 분자가 KRX만이었다 — 9-14부터 12-24까지 70거래일의 1420 행이
+            # 1535 행보다 약 10%p 낮다. 2026-12-28부터 15:35와 같은 정의(KRX+NXT 상위 5 ÷ KRX 전체)로 맞춘다.
+            if d["slot"] == "1420" and total_eok > 0:
+                d["top5_pct"] = round(sum(x["total_eok"] for x in rows[:5]) / total_eok * 100, 1)
             d["day_rows"] = rows          # 전체 — 15:35 시뮬레이터 스냅샷이 상위 40·상승률 상위를 여기서 뽑는다
         except Exception as e:
             logger.warning(f"상한가·집중도·상위 계산 실패: {e}")
@@ -548,7 +552,7 @@ def build_map(d: dict) -> Path | None:
     return build(out, title)
 
 
-# 판단·매매 기록은 카드 봇 한 곳에서만 한다(2026-12-28 사용자 결정). 이 봇은 받지 않는다.
+# 판단·매매 기록은 카드 봇 한 곳에서만 한다(2026-12-28 사용자 결정). 이 봇은 입력을 받지 않는다.
 CAPTION_1420 = "판단과 매매 기록은 카드 봇에서"
 CAPTION_1930 = "✍️ 오늘 판단을 안 적었다면 카드 봇에서"
 
@@ -561,8 +565,7 @@ def build_heat(d: dict) -> Path | None:
     return build_heatmap(d.get("quotes") or {}, out, title, f"{now.strftime('%H:%M')} 현재")
 
 
-def send(d: dict, snap: Path | None = None) -> bool:
-    """snap = save_app_snapshot이 만든 파일. 14:20 한 장은 카드 봇과 같은 이 파일로 그린다."""
+def send(d: dict) -> bool:
     # 2026-09-30부터 텍스트 대신 카드 이미지(사용자: "문자는 가독성이 너무 떨어져"). 카드가 안 그려지거나
     # 사진 전송이 실패하면 예전 텍스트로 보낸다 — 알림이 비는 것보다 낫다.
     # 2026-10-25 사용자 결정: 알림은 하루 3번(07:40·14:20·19:30). 15:35·17:50은 저장·스냅샷만 하고 보내지 않는다
@@ -571,16 +574,18 @@ def send(d: dict, snap: Path | None = None) -> bool:
         logger.info(f"{slot} 시황은 발송하지 않는다(저장·스냅샷만)")
         return True
     if slot == "1420":
-        # 2026-12-28 사용자 결정: 그림 7장 + 테마 맵 대신 한 장
+        # 점검 카드 4장 + 테마 맵을 앨범 한 묶음으로 — 알림은 한 번 울린다
         try:
-            from scripts.brief_one import build as build_one
-            page = build_one(json.loads(snap.read_text(encoding="utf-8")) if snap else None, REPORTS_DIR / "brief_one")
-            if page and ntf.send_photo(page, caption=CAPTION_1420):
-                logger.info("14:20 시황 한 장 발송 성공")
+            from scripts.check_cards import CARDS, build as build_checks
+            cards = build_checks(d, REPORTS_DIR / "check_cards")
+            img = build_heat(d) or build_map(d)
+            album = cards + ([img] if img else [])
+            if len(cards) == len(CARDS) and ntf.send_media_group(album, caption=CAPTION_1420):
+                logger.info(f"14:20 점검 카드 앨범 발송 성공 ({len(album)}장)")
                 return True
-            logger.warning("14:20 시황 한 장 실패 — 예전 시황 카드로 보낸다")
+            logger.warning(f"점검 카드 앨범 실패(카드 {len(cards)}장) — 예전 시황 카드로 보낸다")
         except Exception as e:
-            logger.warning(f"14:20 시황 한 장 실패 — 예전 시황 카드로 보낸다: {e}")
+            logger.warning(f"점검 카드 실패 — 예전 시황 카드로 보낸다: {e}")
     from scripts.market_card import build as build_card
     text = build_text(d)
     from scripts.card_history import attach

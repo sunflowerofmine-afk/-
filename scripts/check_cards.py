@@ -1,21 +1,19 @@
 # scripts/check_cards.py
 """14:20 점검 카드 — 강사가 판단 전에 확인하는 질문 하나에 카드 한 장, 답은 숫자만(2026-10-25 사용자 결정).
 
-  1 돌팬티 9강 ① 지수가 오르나, 내리나      — 지수 일봉 60일 + 20·60일선
-  2 돌팬티 9강 ② 시장에 돈이 들어오나       — 지수 거래대금, 전일 같은 시각 대비·진행률, 최근 6거래일
-  3 돌팬티 9강 ③ 어디에 돈이 몰렸나         — 거래대금 상위 10, 투탑, 최근 4일 정규장 일봉
-  4 돌팬티 9강 ④⑤ 상한가와 같은 테마        — 상한가 상위 5(거래대금), 기사 제목 원문, 같은 테마 종목
-  5 돌팬티 9강 ⑥ 수급이 붙어 있나           — 시장 순매수(잠정), 상위 10 기관·외인 연속 일수(전일까지)
-  6 미모사 5강   돈이 한 곳에 몰렸나        — 상위 5 비중·오른 종목 비율·29.5% 이상 수, 최근 6거래일
-  7 미모사 5강   신고가 부근 주도주·NXT     — 상위 10의 250거래일 고가 대비, NXT 거래상위 포함 여부 + 판 입력 안내
+  1 돌팬티 9강 ①  지수가 오르나, 내리나  — 지수 일봉 60일 + 20·60일선
+  2 돌팬티 9강 ②⑥ · 미모사 5강 순서 1    — 시장의 돈: 거래대금(최근 6거래일), 개인·기관·외국인(시장 전체만), 쏠림(오늘 값만)
+  3 돌팬티 9강 ③ · 미모사 5강 순서 3·4   — 거래대금 상위 10: 등락, 250거래일 고가 대비, NXT, 최근 4일 일봉
+  4 돌팬티 9강 ④⑤ 상한가와 같은 테마     — 상한가 상위 5(거래대금), 기사 제목 원문 두 건까지, 같은 테마 종목
+  5번째 장은 테마 히트맵(`market_brief.build_heat`). 2026-12-28 사용자 결정으로 8장을 5장으로 합쳤다.
 
 판정·해석 문구는 넣지 않는다([[feedback_display_discipline]]). 기사 제목은 원문이고 상승 원인은 확인하지 않는다.
-복기 카드(`build_review`)는 판단 전에 보내지 않는다 — 사용자가 매수(연습 포함)를 적은 뒤 수거 때 보낸다.
 어느 수집이 실패해도 그 칸만 비우고 나머지는 그린다. 견본·GPT 검토: 백업 레포 `교차검증/운용전략_2026-10-25/`.
 """
 from __future__ import annotations
 
 import csv
+import html
 import logging
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
@@ -29,6 +27,7 @@ logger = logging.getLogger(__name__)
 KRX_CLOSE_DIR = Path("data") / "krx_close"
 TWIN_CODES = ("005930", "000660")
 ORANGE = "#d97706"
+LINE = "#c9ced6"        # 종목 사이 구분선
 _WD = ["월", "화", "수", "목", "금", "토", "일"]
 
 
@@ -102,33 +101,6 @@ def _index_rows(code: str, today_s: str) -> list[dict]:
     return rows[-60:]
 
 
-def _consec(rows: list[dict], key: str) -> int:
-    from scripts.naver_api import to_float
-    vals = [to_float(x.get(key)) or 0 for x in rows]
-    if not vals or vals[0] == 0:
-        return 0
-    s = 1 if vals[0] > 0 else -1
-    n = 0
-    for v in vals:
-        if v * s > 0:
-            n += 1
-        else:
-            break
-    return s * n
-
-
-def _supply_days(code: str, today_s: str) -> tuple[int | None, int | None]:
-    """기관·외인 연속 순매수(+)/순매도(-) 일수 — 전일까지(장중엔 오늘 확정치가 없다)."""
-    from scripts.naver_api import STOCK_TREND_URL, get_json
-    try:
-        rows = get_json(STOCK_TREND_URL.format(code=code), {"pageSize": 20}) or []
-        rows = [x for x in rows if str(x.get("bizdate", "")) < today_s.replace("-", "")]
-        return _consec(rows, "organPureBuyQuant"), _consec(rows, "foreignerPureBuyQuant")
-    except Exception as e:
-        logger.warning(f"[{code}] 수급 일수 실패: {e}")
-        return None, None
-
-
 def _fetch_quote(code: str) -> dict:
     from scripts.fetch_morning_nxt import _fetch_quote as fq
     return fq(code)
@@ -148,30 +120,54 @@ def _hi250(code: str, today_s: str, today_high: float | None) -> tuple[float | N
     return (max(vals) if vals else None), len(vals)
 
 
-def _news_title(code: str, name: str, since: str, until: str) -> dict | None:
-    """since·until: YYYYMMDDHHMM. 게시 시각으로 거른 가장 최근 기사 한 건(원문 제목)."""
+# 시장 전체 시황·순위 기사 — 종목 뉴스 목록에 섞여 오지만 그 종목 소식이 아니다(제목에 종목명이 있으면 남긴다)
+_MARKET_NEWS = ("서울데이터랩", "코스피", "코스닥", "증시", "인기 검색", "장 초반", "시황")
+
+
+def _news_titles(code: str, name: str, since: str, until: str, n: int = 2) -> list[dict] | None:
+    """since·until: YYYYMMDDHHMM. 그 사이 기사 n건 — 제목에 종목명이 든 것 먼저, 같은 조건이면 최근 것 먼저(원문 제목).
+    조회 실패는 None, 기사가 없으면 빈 목록."""
     from scripts.fetch_news import NEWS_URL
     from scripts.naver_api import get_json
     try:
         g = get_json(NEWS_URL.format(code=code), {"pageSize": 30, "page": 1}) or []
     except Exception as e:
         logger.warning(f"[{code}] 기사 실패: {e}")
-        return {"err": True}
+        return None
+    out, seen = [], set()
     items = [it for grp in g for it in (grp.get("items") or [])]
-    ok = sorted((it for it in items if since <= str(it.get("datetime", ""))[:12] <= until),
-                key=lambda it: str(it.get("datetime")), reverse=True)
-    for it in ok:
-        title = str(it.get("titleFull") or it.get("title") or "").strip()
-        if name in title or name[:3] in title:
-            dt = str(it["datetime"])
-            return {"title": title, "office": it.get("officeName"), "time": f"{dt[4:6]}/{dt[6:8]} {dt[8:10]}:{dt[10:12]}"}
-    return {"none_named": bool(ok)}
+    for it in sorted(items, key=lambda it: str(it.get("datetime")), reverse=True):
+        dt = str(it.get("datetime", ""))
+        title = html.unescape(str(it.get("titleFull") or it.get("title") or "")).strip()
+        if not title or title[:18] in seen or not since <= dt[:12] <= until:
+            continue
+        if name not in title and any(w in title for w in _MARKET_NEWS):
+            continue
+        seen.add(title[:18])
+        out.append({"title": title, "office": it.get("officeName"), "named": name in title,
+                    "time": f"{dt[4:6]}/{dt[6:8]} {dt[8:10]}:{dt[10:12]}"})
+    out.sort(key=lambda t: not t["named"])      # 정렬이 안정적이라 최근순은 유지된다
+    return out[:n]
+
+
+def _same_theme(code: str, themes: list[dict], members: dict, quotes: dict, n: int = 5) -> dict | None:
+    """그 종목이 속한 테마 중 오늘 등락률이 가장 높은 테마와, 그 안 거래대금 상위 n종목(자기 빼고).
+    2026-12-28까지는 등락률 상위 30개 테마에서만 찾아 자주 비었다 → 전체 테마(theme_members.json)에서 찾는다."""
+    for t in themes:                              # 등락률 높은 순
+        codes = members.get(str(t.get("no"))) or []
+        if code not in codes:
+            continue
+        mates = sorted((m for m in codes if m != code and m in quotes), key=lambda m: -(quotes[m].get("tv") or 0))[:n]
+        if mates:
+            return {"name": t.get("name"), "chg": t.get("chg"),
+                    "mates": [(quotes[m]["name"], quotes[m]["chg"]) for m in mates]}
+    return None
 
 
 def collect_extra(d: dict) -> dict:
     """market_brief.collect() 결과(d)에 점검 카드용 자료를 더한다. 14:20 실행에서만."""
     from scripts import market_history as mh
-    from scripts.naver_api import fetch_stock_default, fetch_group_list, fetch_group_stocks, to_float
+    from scripts.naver_api import fetch_stock_default, fetch_group_list, to_float
     now: datetime = d["now"]
     today_s = now.date().isoformat()
     x: dict = {"time": now.strftime("%H:%M")}
@@ -222,7 +218,6 @@ def collect_extra(d: dict) -> dict:
         code = r["code"]
         f = dict(r, rank=i, new=bool(prev) and code not in prev)
         f["bars"] = bars(code, price.get(code))
-        f["inst_days"], f["frgn_days"] = _supply_days(code, today_s)
         th = (today_ohlc.get(code) or (None, None))[1]
         hi, n = _hi250(code, today_s, th)
         cur = price.get(code)
@@ -243,29 +238,19 @@ def collect_extra(d: dict) -> dict:
     x["limit_n"] = len(real)
     since = (days[-1].replace("-", "") + "1530") if days else today_s.replace("-", "") + "0000"
     until = now.strftime("%Y%m%d%H%M")
-    themes, members, mnames = [], {}, {}
+    themes, members = [], {}
     try:
-        themes = sorted((t for t in fetch_group_list("theme") if to_float(t.get("changeRate")) is not None),
-                        key=lambda t: -to_float(t.get("changeRate")))[:30]
-        for t in themes:
-            ms = fetch_group_stocks("theme", t.get("no"))
-            members[t.get("name")] = [str(m.get("itemcode")) for m in ms]
-            mnames.update({str(m.get("itemcode")): m.get("itemname") for m in ms})
+        from scripts.theme_members import load as load_members
+        members = {str(t["no"]): [str(c) for c in t["codes"]] for t in (load_members() or {}).get("themes") or []}
+        themes = sorted(({"no": t.get("no"), "name": t.get("name"), "chg": to_float(t.get("changeRate"))}
+                         for t in fetch_group_list("theme") if to_float(t.get("changeRate")) is not None),
+                        key=lambda t: -t["chg"])
     except Exception as e:
         logger.warning(f"테마 구성 실패: {e}")
-    chg_now = {r["code"]: r.get("chg") for r in (d.get("day_rows") or [])}
     lim = []
     for r in real[:5]:
-        f = dict(r)
-        f["news"] = _news_title(r["code"], r["name"], since, until)
-        th = next((t for t in themes if r["code"] in members.get(t.get("name"), [])), None)
-        if th:
-            mates = [m for m in members[th.get("name")] if m != r["code"] and chg_now.get(m) is not None]
-            tvs = {x_["code"]: x_.get("total_eok") or 0 for x_ in (d.get("day_rows") or [])}
-            mates.sort(key=lambda m: -tvs.get(m, 0))
-            f["theme"] = {"name": th.get("name"), "chg": to_float(th.get("changeRate")),
-                          "mates": [(mnames.get(m, m), chg_now.get(m)) for m in mates[:4]]}
-        lim.append(f)
+        lim.append({**r, "news": _news_titles(r["code"], r["name"], since, until),
+                    "theme": _same_theme(r["code"], themes, members, d.get("quotes") or {})})
     x["limit_top"] = lim
     x["limit_rest"] = [r["name"] for r in real[5:]]
     return x
@@ -343,10 +328,10 @@ def _mini(c, x0, x1, ymid, hh, bars) -> int:
     return len(ok)
 
 
-def _card1(d, x, out, stamp):
+def _card_index(d, x, out, stamp):
     from scripts.market_brief import _macro_line
     c = _Canvas(130)
-    _head(c, "1/7", "돌팬티 9강 · 2시 30분 점검 ①", "지수가 오르나, 내리나", "9강 사전 점검 6단계")
+    _head(c, "1/5", "돌팬티 9강 · 2시 30분 점검 ①", "지수가 오르나, 내리나", "9강 사전 점검 6단계")
     y = 20
     idx = d.get("index") or {}
     for code, key in (("KOSPI", "kospi"), ("KOSDAQ", "kosdaq")):
@@ -374,219 +359,186 @@ def _card1(d, x, out, stamp):
     c.save(out, _foot(c, y + 2, stamp))
 
 
-def _card2(d, x, out, stamp):
-    c = _Canvas(100)
-    _head(c, "2/7", "돌팬티 9강 · 2시 30분 점검 ②", "시장에 돈이 들어오나", "9강 사전 점검 6단계")
+def _card_money(d, x, out, stamp):
+    """시장의 돈 한 장 — 거래대금 / 시장 전체 수급 / 쏠림(2026-12-28 사용자 결정으로 세 장을 합침)."""
+    c = _Canvas(134)
+    _head(c, "2/5", "돌팬티 9강 ②⑥ · 미모사 5강 순서 1", "시장에 돈이 들어오나 · 누가 사나 · 몰렸나", "9강 · 5강")
+    # 거래대금
     ci = d.get("cmp_idx") or {}
-    y = 21
+    y = 20
+    c.text(3, y, "거래대금", size=12, bold=True)
+    c.text(97, y, "주식 · 정규장, 지금까지", size=9, color=SUB, ha="right")
     for i, (nm, k, col) in enumerate((("코스피", "kospi", KOSPI_C), ("코스닥", "kosdaq", KOSDAQ_C))):
         xx = 3 + i * 48
-        c.box(xx, y, 46, 22)
-        c.text(xx + 3, y + 5, f"{nm} 거래대금(주식·정규장, 지금까지)", size=9.5, color=SUB)
-        c.text(xx + 3, y + 11.5, _tv(d.get(f"{k}_idx_tv_eok")), size=17, bold=True)
+        c.box(xx, y + 4, 46, 15)
+        c.text(xx + 3, y + 9, nm, size=10.5, color=col, bold=True)
+        c.text(xx + 43, y + 9, _tv(d.get(f"{k}_idx_tv_eok")), size=16, bold=True, ha="right")
         prog = ci.get(f"progress_{k}")
-        c.text(xx + 3, y + 18, f"전일 같은 시각 대비 {_pct(ci.get(f'{k}_vs_prev'), 1)} · 전일 하루치의 {'-' if prog is None else f'{prog}%'}",
-               size=9, color=INK)
-    y = 50
-    c.text(3, y, "최근 거래일 (각 날 15:35 실행분) + 오늘 지금까지", size=11, bold=True)
-    c.text(83, y, "■ 코스피", size=9.5, color=KOSPI_C, ha="right")
-    c.text(97, y, "■ 코스닥", size=9.5, color=KOSDAQ_C, ha="right")
-    rows = list(x.get("hist") or []) + [{"date": d["now"].date().isoformat(), "kospi": d.get("kospi_idx_tv_eok"),
+        c.text(xx + 3, y + 15.5, f"전일 같은 시각 대비 {_pct(ci.get(f'{k}_vs_prev'), 1)} · 전일 하루치의 {'-' if prog is None else f'{prog}%'}",
+               size=8.5, color=INK)
+    rows = list(x.get("hist") or []) + [{"date": "", "kospi": d.get("kospi_idx_tv_eok"),
                                            "kosdaq": d.get("kosdaq_idx_tv_eok"), "today": True}]
     vmax = max(((r.get("kospi") or 0) + (r.get("kosdaq") or 0)) for r in rows) or 1
+    base = 65
     for j, r in enumerate(rows):
         xx = 6 + j * 15.5
-        base = y + 34
-        hk = 28 * (r.get("kospi") or 0) / vmax
-        hq = 28 * (r.get("kosdaq") or 0) / vmax
+        hk = 16 * (r.get("kospi") or 0) / vmax
+        hq = 16 * (r.get("kosdaq") or 0) / vmax
         a = 0.45 if r.get("today") else 1.0
         c.rect(xx, base - hk, 9, hk, KOSPI_C, alpha=a)
         c.rect(xx, base - hk - hq, 9, hq, KOSDAQ_C, alpha=a)
-        c.text(xx + 4.5, base - hk - hq - 2.5, _tv((r.get("kospi") or 0) + (r.get("kosdaq") or 0)), size=8, ha="center")
+        c.text(xx + 4.5, base - hk - hq - 2, _tv((r.get("kospi") or 0) + (r.get("kosdaq") or 0)), size=8, ha="center")
         lab = "오늘(지금까지)" if r.get("today") else r["date"][5:].replace("-", "/")
-        c.text(xx + 4.5, base + 3, lab, size=8.5, color=INK if r.get("today") else SUB, ha="center")
-    c.save(out, _foot(c, y + 41, stamp))
+        c.text(xx + 4.5, base + 2.7, lab, size=8.5, color=INK if r.get("today") else SUB, ha="center")
+    # 수급 — 시장 전체만, 종목별은 뺐다
+    y = 75
+    c.hline(y - 3.5, color=LINE)
+    c.text(3, y, "수급", size=12, bold=True)
+    c.text(97, y, "오늘 순매수(잠정)", size=9, color=SUB, ha="right")
+    who = (("개인", "personal"), ("기관", "inst"), ("외국인", "foreign"))
+    for j, (lab, _) in enumerate(who):
+        c.text(41 + j * 28, y + 5.5, lab, size=10, color=SUB, ha="right")
+    for i, (mk, nm) in enumerate((("KOSPI", "코스피"), ("KOSDAQ", "코스닥"))):
+        yy = y + 11.5 + i * 6.5
+        fl = (d.get("flow") or {}).get(mk) or {}
+        c.text(3, yy, nm, size=11.5, bold=True)
+        for j, (_, k) in enumerate(who):
+            v = fl.get(k)
+            c.text(41 + j * 28, yy, "-" if v is None else f"{v:+,.0f}억", size=12.5, color=_tone(v), bold=True, ha="right")
+    # 쏠림 — 오늘 값만
+    y = 102
+    c.hline(y - 4, color=LINE)
+    c.text(3, y, "쏠림", size=12, bold=True)
+    c.text(97, y, "오늘 값", size=9, color=SUB, ha="right")
+    for i, (nm, v, unit, note) in enumerate((("상위 5종목 비중", d.get("top5_pct"), "%", "KRX+NXT ÷ 시장 전체"),
+                                            ("오른 종목 비율", d.get("adl_pct"), "%", "보합 제외"),
+                                            ("상한가", x.get("limit_n"), "개", "상장 첫날 제외"))):
+        xx = 3 + i * 32
+        c.box(xx, y + 4, 30, 17)
+        c.text(xx + 3, y + 8, nm, size=9.5, color=INK)
+        c.text(xx + 3, y + 13.5, "-" if v is None else f"{v:.0f}{unit}", size=17, bold=True)
+        c.text(xx + 3, y + 18.7, note, size=8, color=SUB)
+    c.save(out, _foot(c, y + 24, stamp))
 
 
-def _card3(d, x, out, stamp):
+def _card_top10(d, x, out, stamp):
+    """거래대금 상위 10 한 장 — 순위·등락·거래대금·NXT·250일 고가 대비·일봉(2026-12-28 사용자 결정으로 두 장을 합침)."""
+    from scripts.market_brief import nights_note
     rows = x.get("top10") or []
-    c = _Canvas(44 + len(rows) * 9)
-    _head(c, "3/7", "돌팬티 9강 · 2시 30분 점검 ③", "어디에 돈이 몰렸나 · 투탑이 대금을 끌고 가나", "9강 사전 점검 6단계")
-    y = 20
     days = x.get("days") or []
-    for xx, s in ((3, "순위"), (10, "종목"), (40, "등락"), (55, "거래대금 KRX+NXT"),
-                  (78, f"{days[0]} → {days[-1]} 일봉" if days else "최근 4일 일봉")):
-        c.text(xx, y, s, size=9, color=SUB)
-    c.hline(y + 2.5)
     nd = x.get("rank_days") or 0
-    for r in rows:
-        y += 9
-        twin = r["code"] in TWIN_CODES
+    c = _Canvas(56 + len(rows) * 9.6)
+    _head(c, "3/5", "돌팬티 9강 ③ · 미모사 5강 순서 3·4", "어디에 돈이 몰렸나 · 신고가 부근인가 · NXT 되나", "9강 · 5강")
+    y = 20
+    for xx, s, ha in ((3, "순위", "left"), (9, "종목", "left"), (44, "등락", "right"), (60, "거래대금", "right"),
+                      (78, "250일 고가 대비", "right"), (81, f"{days[0]} → {days[-1]}" if days else "최근 4일 일봉", "left")):
+        c.text(xx, y, s, size=9, color=SUB, ha=ha)
+    c.hline(y + 2.5)
+    y -= 1.2
+    for i, r in enumerate(rows):
+        y += 9.6
+        if i:
+            c.hline(y - 3.9, color=LINE)
+        twin, new = r["code"] in TWIN_CODES, r.get("new")
         if twin:
-            c.rect(1.5, y - 3.3, 97, 8.2, "#fff4e0")
+            c.rect(1.5, y - 3.5, 97, 8.8, "#fff4e0")
         c.text(4.5, y, str(r["rank"]), size=11, bold=True, ha="center")
-        c.text(10, y, r["name"], size=11, bold=twin)
-        if nd and not r.get("new"):
+        c.text(9, y, r["name"], size=11, bold=twin)
+        if new:
+            c.text(9, y + 3.8, "상장 첫날", size=8, color=SUB)
+        elif nd:
             pr = r.get("prev_rank")
             prev_s = "전일 저장 없음" if pr is None else (f"전일 {pr}위" if pr <= 99 else "전일 100위 밖")
-            c.text(10, y + 3.6, f"{prev_s} · 최근 {nd}일 중 상위 10 {r.get('top10_cnt', 0)}번", size=8, color=SUB)
-        c.text(40, y, _pct(r.get("chg")), size=11, color=_tone(r.get("chg")), bold=True)
-        c.text(55, y, _tv(r.get("total_eok")), size=11)
-        n = _mini(c, 78, 97, y, 5.6, r.get("bars") or [])
-        if r.get("new"):
-            c.text(78, y, "상장 첫날", size=8.5, color=SUB)
-        elif n == 0:
-            c.text(78, y, "일봉 없음", size=8.5, color=SUB)
-    y += 9
-    c.text(3, y, "봉: KRX 정규장 시가·고가·저가·종가(지난날은 15:35 저장분, 오늘은 지금까지) · 종목마다 자기 범위로 그림 · 주황 줄 = 투탑",
+            c.text(9, y + 3.8, f"{prev_s} · {nd}일 중 {r.get('top10_cnt', 0)}번", size=8, color=SUB)
+        c.text(44, y, _pct(r.get("chg")), size=11, color=_tone(r.get("chg")), bold=True, ha="right")
+        c.text(60, y, _tv(r.get("total_eok")), size=11, ha="right")
+        nx, ok = r.get("nxt_eok") or 0, r.get("nxt_ok")
+        if ok is False:
+            c.text(60, y + 3.8, "NXT 거래 불가", size=8, color=INK, bold=True, ha="right")
+        else:
+            nx_s = _tv(nx) if nx > 0 else ("미확인" if ok is None else "-")
+            c.text(60, y + 3.8, f"NXT {nx_s}", size=8, color=SUB, ha="right")
+        v, n = r.get("vs_hi"), r.get("n_days") or 0
+        c.text(78, y, "-" if v is None or new else f"{v:+.1f}%", size=11, ha="right")
+        if 0 < n < 250 and not new:
+            c.text(78, y + 3.8, f"상장 {n}일째", size=8, color=SUB, ha="right")
+        if not _mini(c, 81, 98, y + 0.6, 6, r.get("bars") or []):
+            c.text(81, y, "일봉 없음", size=8.5, color=SUB)
+    y += 9.5
+    c.text(3, y, "거래대금 = KRX+NXT · 주황 줄 = 투탑 · 봉 = KRX 정규장, 종목마다 자기 범위 · 오늘 봉은 지금까지", size=8, color=SUB)
+    y += 4
+    c.text(3, y, (f"'{nd}일 중 몇 번' = 최근 {nd}거래일(15:35 저장분) 거래대금 상위 10에 든 횟수 · " if nd else "") + "NXT - = 상위 100 밖",
            size=8, color=SUB)
-    if nd:
-        y += 4
-        c.text(3, y, "전일 순위·상위 10 횟수: 각 날 15:35 저장분(KRX 정규장 + NXT) 거래대금, 오늘과 같은 종목군 · 오늘 순위는 지금까지 누적이라 시점이 다름", size=8, color=SUB)
+    y += 5
+    nx_day = d.get("next_day")
+    lead = f"다음 거래일 {nx_day.month:02d}/{nx_day.day:02d} ({_WD[nx_day.weekday()]}) {nights_note(d)}  ·  " if nx_day else ""
+    c.text(3, y, lead + "판단은 카드 봇에 먼저 적어 주세요", size=10, color=INK, bold=True)
     c.save(out, _foot(c, y + 4, stamp))
 
 
-def _card4(d, x, out, stamp):
+def _wrap(s: str, n: int) -> str:
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _card_limit(d, x, out, stamp):
     lim = x.get("limit_top") or []
-    news_rows = len(lim)
-    c = _Canvas(48 + max(news_rows, 1) * 13)
-    _head(c, "4/7", "돌팬티 9강 · 2시 30분 점검 ④⑤", "상한가는 무엇이고, 같은 테마는 같이 움직였나", "9강 00:02:05")
+    c = _Canvas(60 + max(len(lim), 1) * 26 + 5 * len(x.get("new_listings") or []))
+    _head(c, "4/5", "돌팬티 9강 · 2시 30분 점검 ④⑤", "상한가는 무엇이고, 같은 테마는 같이 움직였나", "9강 00:02:05")
     y = 21
     if not lim:
         c.text(3, y, "상한가(29.5% 이상, 상장 첫날 제외) 없음", size=11, color=SUB)
         y += 13
-    for f in lim:
-        c.text(3, y, f["name"], size=11.5, bold=True)
-        c.text(28, y, _pct(f.get("chg")), size=10.5, color=UP, bold=True)
-        c.text(97, y, f"거래대금 {_tv(f.get('tv_eok'))}", size=10, color=SUB, ha="right")
-        n = f.get("news") or {}
-        if n.get("title"):
-            line, col = f"기사 {n['time']} {n.get('office') or ''}: {n['title'][:42]}", INK
-        elif n.get("err"):
-            line, col = "기사 조회 실패", SUB
-        elif n.get("none_named"):
-            line, col = "조회 범위(최근 30건) 안에 종목명이 들어간 기사 없음", SUB
-        else:
-            line, col = "조회 범위(최근 30건, 전 거래일 15:30부터 지금) 안에 기사 없음", SUB
-        c.text(5, y + 4.5, line, size=9, color=col)
+    for i, f in enumerate(lim):
+        if i:
+            c.hline(y - 4.2, color=LINE)
+        c.text(3, y, f["name"], size=13, bold=True)
+        c.text(36, y, _pct(f.get("chg")), size=11.5, color=UP, bold=True)
+        c.text(97, y, f"거래대금 {_tv(f.get('tv_eok'))}", size=10.5, color=SUB, ha="right")
+        y += 5.2
+        c.text(3, y, "뉴스", size=9.5, color=SUB)
+        news = f.get("news")
+        if not news:
+            c.text(12, y, "기사 조회 실패" if news is None else "전 거래일 15:30부터 지금까지 이 종목 기사 없음", size=9.5, color=SUB)
+            y += 4.6
+        for n in news or []:
+            c.text(12, y, _wrap(n["title"], 44), size=10, color=INK if n["named"] else SUB)
+            c.text(97, y, n["time"], size=8.5, color=SUB, ha="right")
+            y += 4.6
         th = f.get("theme")
-        if th:
-            mates = " · ".join(f"{nm} {_pct(ch, 1)}" for nm, ch in th["mates"])
-            c.text(5, y + 8.5, f"테마 {th['name']} {_pct(th.get('chg'), 1)}  |  {mates}", size=8.5, color=SUB)
+        c.text(3, y, "관련", size=9.5, color=SUB)
+        if not th:
+            c.text(12, y, "네이버 테마에 속하지 않은 종목", size=9.5, color=SUB)
+            y += 4.6
         else:
-            c.text(5, y + 8.5, "등락률 상위 30개 테마에 없음", size=8.5, color=SUB)
-        y += 13
+            c.text(12, y, f"{th['name']} 테마 {_pct(th.get('chg'), 1)}", size=10, bold=True)
+            y += 4.6
+            for j, (nm, ch) in enumerate(th["mates"]):       # 한 줄에 셋, 등락률은 오르내림 색
+                xx = 12 + (j % 3) * 29
+                if j and j % 3 == 0:
+                    y += 4.4
+                nm = _wrap(nm, 9)
+                c.text(xx, y, nm, size=9.5)
+                c.text(xx + 27, y, _pct(ch, 1), size=9.5, color=_tone(ch), bold=True, ha="right")
+            y += 4.6
+        y += 4.4
     rest = x.get("limit_rest") or []
     if rest:
-        c.text(3, y - 1, f"상한가 {x.get('limit_n')}개 중 거래대금 상위 5개 · 나머지: " + " · ".join(rest[:8]), size=8.5, color=SUB)
+        c.hline(y - 4.2, color=LINE)
+        c.text(3, y - 0.5, f"상한가 {x.get('limit_n')}개 중 거래대금 상위 5개만 자세히", size=9, color=SUB)
+        y += 4
+        c.text(3, y - 0.5, _wrap("나머지: " + " · ".join(rest[:8]), 70), size=9, color=SUB)
         y += 4.5
     for r in x.get("new_listings") or []:
-        c.text(3, y - 1, f"상장 첫날(상한가 아님): {r['name']} {_pct(r.get('chg'))} · 거래대금 {_tv(r.get('tv_eok'))}", size=8.5, color=SUB)
+        c.text(3, y - 0.5, f"상장 첫날(상한가 아님): {r['name']} {_pct(r.get('chg'))} · 거래대금 {_tv(r.get('tv_eok'))}", size=9, color=SUB)
         y += 4.5
-    c.save(out, _foot(c, y - 2, stamp, "기사 제목은 원문 그대로입니다. 그 기사가 오른 원인인지는 확인되지 않았습니다."))
+    c.save(out, _foot(c, y - 1.5, stamp, "뉴스는 제목 원문입니다. 회색은 제목에 종목명이 없는 기사, 오른 원인인지는 확인되지 않았습니다."))
 
 
-def _card5(d, x, out, stamp):
-    rows = x.get("top10") or []
-    c = _Canvas(70 + len(rows) * 6.5)
-    _head(c, "5/7", "돌팬티 9강 · 2시 30분 점검 ⑥", "수급이 붙어 있나", "9강 00:02:15")
-    y = 21
-    for i, mk in enumerate(("KOSPI", "KOSDAQ")):
-        xx = 3 + i * 48
-        fl = (d.get("flow") or {}).get(mk) or {}
-        c.box(xx, y, 46, 17)
-        c.text(xx + 3, y + 4.5, f"{'코스피' if mk == 'KOSPI' else '코스닥'} 오늘 순매수(잠정)", size=10, color=SUB)
-        for j, (nm, k) in enumerate((("외국인", "foreign"), ("기관", "inst"), ("개인", "personal"))):
-            v = fl.get(k)
-            c.text(xx + 3 + j * 14.5, y + 10, nm, size=9, color=SUB)
-            c.text(xx + 3 + j * 14.5, y + 14, "-" if v is None else f"{v:+,.0f}억", size=10.5, color=_tone(v), bold=True)
-    y = 46
-    c.text(3, y, "거래대금 상위 10 · 연속 순매수(+)/순매도(-) 일수 · 전일까지", size=11, bold=True)
-    y += 5
-    for xx, s in ((3, "종목"), (45, "기관"), (65, "외국인")):
-        c.text(xx, y, s, size=9, color=SUB)
-    for r in rows:
-        y += 6.5
-        c.text(3, y, r["name"], size=10.5)
-        for xx, k in ((45, "inst_days"), (65, "frgn_days")):
-            v = r.get(k)
-            if r.get("new"):
-                c.text(xx, y, "상장 첫날", size=10, color=SUB)
-            else:
-                c.text(xx, y, "-" if v is None else f"{v:+d}일", size=10.5, color=_tone(v), bold=True)
-    y += 7
-    c.text(3, y, "프로그램 수급: 자료 확보 미확인 (표시 안 함)", size=9, color=SUB)
-    c.save(out, _foot(c, y + 4, stamp))
-
-
-def _card6(d, x, out, stamp):
-    c = _Canvas(100)
-    _head(c, "6/7", "미모사 5강 · 판단 순서 1", "돈이 한 곳에 몰렸나, 흩어졌나", "5강 판단 순서")
-    y = 21
-    for i, (nm, v, unit) in enumerate((("거래대금 상위 5 비중", d.get("top5_pct"), "%"),
-                                      ("오른 종목 비율", d.get("adl_pct"), "%"),
-                                      ("상한가(상장 첫날 제외)", x.get("limit_n"), "개"))):
-        xx = 3 + i * 32
-        c.box(xx, y, 30, 18)
-        c.text(xx + 3, y + 5, nm, size=9.5, color=SUB)
-        c.text(xx + 3, y + 12.5, "-" if v is None else f"{v:g}{unit}", size=18, bold=True)
-    y = 48
-    c.text(3, y, "최근 거래일 (각 날 15:35 실행분)", size=11, bold=True)
-    y += 6
-    for xx, s in ((3, "날짜"), (25, "상위 5 비중"), (50, "오른 종목"), (75, "29.5% 이상")):
-        c.text(xx, y, s, size=9, color=SUB)
-    for r in x.get("hist") or []:
-        y += 6
-        c.text(3, y, r["date"][5:].replace("-", "/"), size=10.5)
-        c.text(25, y, "-" if r.get("top5") is None else f"{r['top5']:.1f}%", size=10.5)
-        c.text(50, y, "-" if r.get("adl") is None else f"{r['adl']:.1f}%", size=10.5)
-        c.text(75, y, str(r.get("lu") or "-"), size=10.5)
-    c.text(3, y + 6, "지난날 29.5% 이상 수에는 상장 첫날 종목이 섞일 수 있습니다.", size=8.5, color=SUB)
-    c.text(3, y + 10.5, "상위 5 비중 = KRX+NXT 거래대금 상위 5 ÷ KRX 전체(ETF 포함) — 분자·분모 기준이 다릅니다", size=8.5, color=SUB)
-    c.save(out, _foot(c, y + 15, stamp))
-
-
-def _card7(d, x, out, stamp):
-    from scripts.market_brief import nights_note
-    rows = x.get("top10") or []
-    c = _Canvas(62 + len(rows) * 7)
-    _head(c, "7/7", "미모사 5강 · 판단 순서 3·4", "신고가 부근에 주도주가 있나 · NXT로 대응 가능한가", "5강 판단 순서")
-    y = 21
-    for xx, s in ((3, "종목"), (36, "등락"), (52, "최근 250거래일 고가 대비"), (80, "NXT 거래대금")):
-        c.text(xx, y, s, size=9, color=SUB)
-    c.hline(y + 2.5)
-    for r in rows:
-        y += 7
-        c.text(3, y, r["name"], size=11)
-        c.text(36, y, _pct(r.get("chg")), size=11, color=_tone(r.get("chg")), bold=True)
-        v, nd = r.get("vs_hi"), r.get("n_days") or 0
-        if r.get("new"):
-            txt = "상장 첫날"
-        elif v is None:
-            txt = "-"
-        else:
-            txt = f"{v:+.1f}%" + (f" (상장 {nd}일째)" if nd < 250 else "")
-        c.text(52, y, txt, size=11, color=SUB if (v is None or r.get("new")) else INK)
-        nx, ok = r.get("nxt_eok") or 0, r.get("nxt_ok")
-        if ok is False:
-            c.text(80, y, "거래 불가", size=10.5, color=INK, bold=True)
-        else:
-            c.text(80, y, _tv(nx) if nx > 0 else ("미확인" if ok is None else "-"), size=10.5, color=INK if nx > 0 else SUB)
-    y += 8
-    c.text(3, y, "거래 불가 = 네이버에 NXT 시세 없음·거래정지·경쟁매매 불가  ·  - = 거래 가능, 시장별 거래대금 상위 100 밖", size=8.5, color=SUB)
-    nd = d.get("next_day")
-    if nd:
-        y += 5
-        c.text(3, y, f"다음 거래일 {nd.month:02d}/{nd.day:02d} ({_WD[nd.weekday()]}) {nights_note(d)}", size=10, color=INK, bold=True)
-    y += 7
-    c.box(3, y, 94, 13, "#eef3ff")
-    c.text(6, y + 4.5, "판단을 먼저 적어 주세요", size=11, bold=True)
-    c.text(6, y + 9.5, "판 대형주|개별주|무포 / 돈이 간 쪽(예: 투탑 vs 신규주 → 투탑) / 근거  ·  매수는 '손절 가격'까지", size=10)
-    c.save(out, _foot(c, y + 17, stamp))
+CARDS = (_card_index, _card_money, _card_top10, _card_limit)
 
 
 def build(d: dict, out_dir: Path) -> list[Path]:
-    """점검 카드 7장. 자료 수집·그리기가 실패한 장은 건너뛴다(빈 목록이면 호출부가 예전 카드로)."""
+    """점검 카드 4장(CARDS). 자료 수집·그리기가 실패한 장은 건너뛴다(빈 목록이면 호출부가 예전 카드로)."""
     try:
         x = collect_extra(d)
     except Exception as e:
@@ -595,7 +547,7 @@ def build(d: dict, out_dir: Path) -> list[Path]:
     stamp = _stamp(d, x)
     out_dir.mkdir(parents=True, exist_ok=True)
     paths = []
-    for i, fn in enumerate((_card1, _card2, _card3, _card4, _card5, _card6, _card7), 1):
+    for i, fn in enumerate(CARDS, 1):
         p = out_dir / f"check_{i}.png"
         try:
             fn(d, x, p, stamp)
@@ -603,66 +555,3 @@ def build(d: dict, out_dir: Path) -> list[Path]:
         except Exception as e:
             logger.warning(f"점검 카드 {i} 그리기 실패: {e}")
     return paths
-
-
-# ── 복기 카드 (매수 기록 뒤) ─────────────────────────────────────────────
-def build_review(name: str, code: str, practice: bool, out: Path) -> Path | None:
-    """사용자가 적은 매수 종목을 강사 질문으로 다시 본다. 판단 뒤에만 보낸다."""
-    from scripts.fetch_stock_data import fetch_daily_history
-    today_s = datetime.now().date().isoformat()
-    days = _closed_days(today_s + "z", 1)
-    last = _load_close(days[-1]).get(code) if days else None
-    try:
-        df = fetch_daily_history(code, pages=26)
-        df = df.sort_values("date").reset_index(drop=True)
-    except Exception as e:
-        logger.warning(f"[{code}] 복기 카드 일봉 실패: {e}")
-        df = None
-    hi = vs = None
-    if df is not None and len(df) >= 2:
-        hi = float(df.tail(250)["high"].max())
-        cur = _f(last.get("현재가")) if last else float(df.iloc[-1]["close"])
-        vs = round((cur / hi - 1) * 100, 1) if hi and cur else None
-    # 양봉 다음 날 시가 — 네이버 일봉 종가는 애프터마켓가라 15:35 저장 파일(정규장)로만 잰다
-    recent = [(day, _load_close(day).get(code)) for day in _closed_days(today_s + "z", 11)]
-    recent = [(day, r) for day, r in recent if r and _f(r.get("시가")) and _f(r.get("현재가"))]
-    gaps = []
-    for (_, a), (_, b) in zip(recent, recent[1:]):
-        if _f(a["현재가"]) > _f(a["시가"]):
-            gaps.append(round((_f(b["시가"]) / _f(a["현재가"]) - 1) * 100, 1))
-    gaps = gaps[-5:]
-    if len(recent) < 2:
-        gap_txt = "정규장 저장 자료 부족"
-    elif gaps:
-        gap_txt = "최근 양봉 다음 날 시가: " + " ".join(f"{g:+.1f}%" for g in gaps)
-    else:
-        gap_txt = f"최근 {len(recent)}거래일 양봉 없음"
-    tv = _f(last.get("거래대금")) / 1e8 if last and _f(last.get("거래대금")) else None
-    c = _Canvas(150)
-    _head(c, "복기", "매수 기록 뒤에만 옵니다", "고른 종목을 강사 질문으로 다시 보기", "판단 전에는 보내지 않음")
-    y = 21
-    c.text(3, y, f"{'연습 ' if practice else ''}매수: {name}"
-                 + (f" · 정규장 거래대금 {_tv(tv)}" if tv else "") + (f" · 250일 고가 대비 {vs:+.1f}%" if vs is not None else ""),
-           size=10.5, bold=True)
-    blocks = [
-        ("돌팬티 9강", [("거래대금 1,500억 이상인가", _tv(tv) if tv else "확인 불가"),
-                       ("NXT: 7시 이후 보합을 뚫고 오르는가, 아니면 7시 반 이후까지 기다린다", "19:00 이후 직접 확인"),
-                       ("NXT에서 손실 중이면 KRX로 넘기지 않는다 (00:18:59)", "다음 거래일 08:00부터"),
-                       ("손실 중이면 15분 안에 대응을 끝낸다 (00:19:29)", "다음 거래일")]),
-        ("미모사 5강", [("신고가 또는 신고가 부근인가", f"250일 고가 대비 {vs:+.1f}%" if vs is not None else "확인 불가"),
-                       ("뉴스·테마·일정 명분이 있는가", "직접 확인"),
-                       ("제외: 양봉 다음 날마다 갭하락하는 종목인가", gap_txt)]),
-        ("이러면 틀린 판단 (미리 적기)", [("평균단가를 깨고 약해지면 손절 (미모사 5강)", "가격: 직접 적기"),
-                                     ("1회 손절 15만 원 (하루 시간표)", "300만 원 기준 -5%")]),
-    ]
-    y += 7
-    for title, items in blocks:
-        c.text(3, y, title, size=12, bold=True)
-        c.hline(y + 2.5)
-        y += 7
-        for q, a in items:
-            c.text(5, y, q, size=10)
-            c.text(97, y, a, size=10, color=SUB, ha="right")
-            y += 6.2
-        y += 3
-    return c.save(out, _foot(c, y, "전 거래일 정규장 값(15:35 저장분) · 네이버 일봉"))

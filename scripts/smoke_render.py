@@ -110,35 +110,8 @@ def _check_market_card(verbose: bool) -> list[str]:
     return fails
 
 
-def _check_brief_one(verbose: bool) -> list[str]:
-    """14:20 시황 한 장 — 값이 있을 때 · 일부만 · 전부 비었을 때."""
-    fails = []
-    try:
-        import tempfile
-        from pathlib import Path
-        from scripts.brief_one import draw
-        out = Path(tempfile.mkdtemp())
-        base = {"date": "2026-12-24", "slot": "1420", "time": "14:21"}
-        full = {**base, "kospi": {"level": 5265.6, "chg": 0.81, "ma20_prev": 5182.1}, "kosdaq": {"level": 736.6, "chg": -0.53},
-                "tv": {"kospi_eok": 79037.0, "kosdaq_eok": 60278.0, "kospi_vs_prev": -14.6, "kosdaq_vs_prev": None},
-                "adl_pct": 51.1, "two_top_share_pct": 21.1, "nights": 4, "futures": {"나스닥선물": 0.03},
-                "theme_flow": {"themes": [{"theme": "피지컬 AI/휴머노이드 로봇", "eok": 6705, "leaders": ["현대차"]}]},
-                "day_top": [{"code": "A", "name": "가", "chg": 1.0, "total_eok": 24265.0}, {"code": "B", "name": "첫날", "chg": 187.5, "total_eok": 900.0}],
-                "stocks": {"A": {"vs60": 0.0, "days": 9}},
-                "new_highs": [{"code": "C", "name": "다", "chg": 7.1, "total_eok": 2740, "vs60": 16.1, "tv_x": 8.9}],
-                "events": {"macro": [{"when": "12-10 04:00", "country": "미국", "title": "FOMC 성명"}] * 6, "earnings": []}}
-        for tag, v in (("값 있음", full), ("빈 값", base), ("일정 실패", {**base, "events": {"macro": None}})):
-            if not draw(v, out / f"{len(v)}.png").exists():
-                fails.append(f"[시황 한 장] {tag}: 렌더 실패")
-    except Exception as e:
-        fails.append(f"[시황 한 장] {e}")
-        if verbose:
-            traceback.print_exc()
-    return fails
-
-
 def _check_check_cards(verbose: bool) -> list[str]:
-    """14:20 점검 카드 7장 + 복기 카드 그리기 — 자료가 있을 때와 전부 비었을 때. 수집(네트워크)은 건너뛴다."""
+    """14:20 점검 카드 4장 그리기 — 자료가 있을 때와 전부 비었을 때. 수집(네트워크)은 건너뛴다."""
     fails = []
     try:
         import tempfile
@@ -157,13 +130,13 @@ def _check_check_cards(verbose: bool) -> list[str]:
                   "hist": [{"date": "2026-09-26", "kospi": 1.5e5, "kosdaq": 5e4, "top5": 33.0, "adl": 40.0, "lu": "3"}],
                   "top10": top, "limit_n": 1, "limit_rest": [], "new_listings": [{"name": "신규", "chg": 35.0, "tv_eok": 700.0}],
                   "limit_top": [{"name": "상한", "chg": 29.9, "tv_eok": 120.0,
-                                 "news": {"title": "상한 공시", "office": "언론", "time": "09/29 10:00"},
+                                 "news": [{"title": "상한 공시", "office": "언론", "time": "09/29 10:00", "named": True}, {"title": "업종 기사", "office": "언론", "time": "09/29 09:00", "named": False}],
                                  "theme": {"name": "테마", "chg": 2.0, "mates": [("동료", 1.0)]}}]}
         d_full = {"now": datetime(2026, 9, 29, 14, 21), "index": {"kospi_level": 101.0, "kospi_chg": 0.5},
                   "cmp_idx": {"kospi_vs_prev": 3.0, "progress_kospi": 70}, "kospi_idx_tv_eok": 1.2e5,
                   "flow": {"KOSPI": {"foreign": -100.0, "inst": 50.0, "personal": 50.0}},
                   "adl_pct": 40.0, "top5_pct": 33.0, "next_day": date(2026, 9, 30), "nights": 1}
-        fns = (cc._card1, cc._card2, cc._card3, cc._card4, cc._card5, cc._card6, cc._card7)
+        fns = cc.CARDS
         for tag, d, x in (("값 있음", d_full, x_full), ("빈 값", {"now": datetime(2026, 9, 29, 14, 21)}, {"time": "14:21"})):
             for i, fn in enumerate(fns, 1):
                 p = out / f"check_{tag}_{i}.png"
@@ -244,7 +217,6 @@ def main() -> int:
 
     fails = (_check_morning(args.verbose)
              + _check_market_card(args.verbose)
-             + _check_brief_one(args.verbose)
              + _check_check_cards(args.verbose)
              + _check_theme_heatmap(args.verbose))
 
