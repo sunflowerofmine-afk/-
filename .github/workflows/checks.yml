@@ -40,7 +40,7 @@ jobs:
           echo "미정의 이름 없음"
 
       # ② 분기별 렌더 — 데이터가 있어야만 타는 경로를 강제로 태운다.
-      - name: 알림·대시보드 출력 스모크
+      - name: 알림 출력 스모크
         run: python -m scripts.smoke_render
 
       # ③ 선별력·손절·게이트 집계가 깨지지 않는지. 데이터는 Actions에 없으므로
