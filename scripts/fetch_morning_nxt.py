@@ -3,7 +3,7 @@
 아침 NXT 프리장 가격 수집 — 매일 08:52 KST 실행(cron-job.org workflow_dispatch).
 
 ★ 2026-11-17 개편(사용자 요청 "고쳐줘"):
-   대상 = ① 텔레그램에 입력한 보유 종목(trades_store.open_positions)
+   대상 = ① (없음 — 보유 종목은 2026-12-28 매매 기록을 카드 봇으로 합치며 뺐다)
           ② 투탑(삼성전자·SK하이닉스) — 항상 NXT 대상이라 수집 성공 여부의 기준이 된다
           ③ 전일 2차 신호 종목(있으면 덧붙임, 없어도 실패 아님)
    전에는 ③만 대상이었고, 신호 종목이 전부 NXT 미대상이면 exit 1로 끝나
@@ -12,7 +12,6 @@
    (`overMarketPriceInfo`의 open/high/low는 진행 중 세션 값, 2026-11-17 저녁장에서 관측).
    보유 종목은 매수가·손절가 대비 %와 "프리장 저가가 손절가를 건드렸는지"를 적는다.
    파일 이름은 이제 **수집한 날짜** 기준: nxt_morning_{오늘}.json (전에는 신호 날짜였다).
-   TRADES_DIR  텔레그램 입력 저장소 (워크플로에서 백업 레포 data/trades)
 
 (아래는 옛 설명 — 신호 종목 수집 시절 기록)
 
@@ -192,7 +191,6 @@ def _pct(a, b):
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     from scripts.market_calendar import is_trading_day, get_now_kst
-    from scripts import trades_store as ts
     now = get_now_kst()
     today = now.date()
     if not is_trading_day(today):
@@ -203,26 +201,7 @@ def main() -> int:
         logger.info(f"이미 존재: {out_path} → skip")
         return 0
 
-    # ① 보유 종목 — 이름으로 입력되므로 코드를 찾는다
-    try:
-        pos = ts.open_positions(days=15)
-    except Exception as e:   # 입력 파일이 깨져도 투탑·신호는 남긴다
-        logger.error(f"보유 입력 읽기 실패: {e}")
-        pos = []
-    logger.info(f"보유 입력 {len(pos)}건 (TRADES_DIR={ts.trades_dir()})")
-    codes = {}
-    if pos:
-        from scripts.morning_briefing import _code_by_name
-        codes = _code_by_name([p["name"] for p in pos])
-
     targets: dict[str, dict] = {}
-    for p in pos:
-        code = codes.get(p["name"])
-        if not code:
-            logger.warning(f"보유 '{p['name']}' 종목코드를 못 찾음 — 건너뜀")
-            continue
-        targets[code] = {"name": p["name"], "role": "보유", "buy_price": p.get("price"),
-                         "stop": p.get("깨는가"), "qty": p.get("qty"), "input_time": p.get("time")}
     for code, name in TWO_TOP.items():
         targets.setdefault(code, {"name": name, "role": "투탑"})
     sig_date, sigs = _find_yesterday_signals()

@@ -4,8 +4,8 @@
 봇은 종목을 고르지 않는다. 후보·게이트·패턴은 계속 계산해 저장하되(백테스트용) 알림엔 싣지
 않는다. 이유: 봇 선별은 D+1 승률 48.1%·중앙값 0.00%로 예측력이 없고, 고수 셋이 산 대장주를
 봇 트랙이 구조적으로 못 고르며, 후보를 보여 주면 사용자 판단이 거기 앵커링된다.
-사용자는 이 시황을 보고 MTS에서 직접 판단하고, 매매 근거는 텔레그램 답장으로 남긴다
-(`scripts/harvest_trades.py`).
+사용자는 이 시황을 보고 MTS에서 직접 판단하고, 판단·매매 기록은 카드 봇에 남긴다
+(2026-12-28부터 이 봇은 입력을 받지 않는다).
 
 내용 = 판단지 0번("오늘 자리가 있는가"). 숫자만 쓴다. "밀리지 않았다" 같은 해석 문구는 넣지
 않는다 — 사용자 요청.
@@ -548,23 +548,9 @@ def build_map(d: dict) -> Path | None:
     return build(out, title)
 
 
-# 판단 기록 안내(2026-10-27 사용자 "나의 시장 뷰, 매수·무포 근거를 적게 알림으로 알려줘").
-# 알림 횟수를 늘리지 않으려고 14:20 앨범·19:30 카드의 설명글로 붙인다. 주문 규칙 ①: 매수는 주문 전에 손절가까지 한 줄.
-VIEW_PROMPT_1420 = (
-    "✍️ 고수 글 열기 전에 내 판단부터\n"
-    "① 장세 → 할 판인가·손실 한도 ② 돈이 간 쪽 ③ 대장주+재료 ④ 일봉 자리·막판(못 봤으면 미확인)\n"
-    "⑤ 밤사이·내일 장전 이벤트 ⑥ NXT·호가로 팔 수 있나 ⑦ 주문 전 한 줄\n"
-    # `판` 줄은 2026-11-11 사용자 결정으로 따로 쓰지 않는다 — 이유는 매수·무포 줄에 적는다(2026-11-17 안내에서 뺌)
-    "매수면 주문 전에: 매수 종목 가격 수량 손절 손절가(또는 -2%) / 이유\n"
-    "  예) 매수 하이닉스 1483000 2주 손절 -2%\n"
-    "무포면: 무포 / 이유\n"
-    "(연습이면 앞에 '연습')"
-)
-VIEW_PROMPT_1930 = (
-    "✍️ 오늘 판단을 안 적었다면 지금\n"
-    "매수면 주문 전에: 매수 종목 가격 수량 손절 손절가\n"
-    "무포면: 무포 / 이유"
-)
+# 판단·매매 기록은 카드 봇 한 곳에서만 한다(2026-12-28 사용자 결정). 이 봇은 받지 않는다.
+CAPTION_1420 = "판단과 매매 기록은 카드 봇에서"
+CAPTION_1930 = "✍️ 오늘 판단을 안 적었다면 카드 봇에서"
 
 
 def build_heat(d: dict) -> Path | None:
@@ -575,7 +561,8 @@ def build_heat(d: dict) -> Path | None:
     return build_heatmap(d.get("quotes") or {}, out, title, f"{now.strftime('%H:%M')} 현재")
 
 
-def send(d: dict) -> bool:
+def send(d: dict, snap: Path | None = None) -> bool:
+    """snap = save_app_snapshot이 만든 파일. 14:20 한 장은 카드 봇과 같은 이 파일로 그린다."""
     # 2026-09-30부터 텍스트 대신 카드 이미지(사용자: "문자는 가독성이 너무 떨어져"). 카드가 안 그려지거나
     # 사진 전송이 실패하면 예전 텍스트로 보낸다 — 알림이 비는 것보다 낫다.
     # 2026-10-25 사용자 결정: 알림은 하루 3번(07:40·14:20·19:30). 15:35·17:50은 저장·스냅샷만 하고 보내지 않는다
@@ -584,24 +571,22 @@ def send(d: dict) -> bool:
         logger.info(f"{slot} 시황은 발송하지 않는다(저장·스냅샷만)")
         return True
     if slot == "1420":
-        # 점검 카드 7장 + 테마 맵을 앨범 한 묶음으로 — 알림은 한 번 울린다
+        # 2026-12-28 사용자 결정: 그림 7장 + 테마 맵 대신 한 장
         try:
-            from scripts.check_cards import build as build_checks
-            cards = build_checks(d, REPORTS_DIR / "check_cards")
-            img = build_heat(d) or build_map(d)
-            album = cards + ([img] if img else [])
-            if len(cards) == 7 and ntf.send_media_group(album, caption=VIEW_PROMPT_1420):
-                logger.info(f"14:20 점검 카드 앨범 발송 성공 ({len(album)}장)")
+            from scripts.brief_one import build as build_one
+            page = build_one(json.loads(snap.read_text(encoding="utf-8")) if snap else None, REPORTS_DIR / "brief_one")
+            if page and ntf.send_photo(page, caption=CAPTION_1420):
+                logger.info("14:20 시황 한 장 발송 성공")
                 return True
-            logger.warning(f"점검 카드 앨범 실패(카드 {len(cards)}장) — 예전 시황 카드로 보낸다")
+            logger.warning("14:20 시황 한 장 실패 — 예전 시황 카드로 보낸다")
         except Exception as e:
-            logger.warning(f"점검 카드 실패 — 예전 시황 카드로 보낸다: {e}")
+            logger.warning(f"14:20 시황 한 장 실패 — 예전 시황 카드로 보낸다: {e}")
     from scripts.market_card import build as build_card
     text = build_text(d)
     from scripts.card_history import attach
     attach(d)
     card = build_card(d, REPORTS_DIR / "market_card")
-    prompt = {"1420": VIEW_PROMPT_1420, "1930": VIEW_PROMPT_1930}.get(slot, "")
+    prompt = {"1420": CAPTION_1420, "1930": CAPTION_1930}.get(slot, "")
     if slot == "1930":
         from scripts.fetch_events import evening_line
         prompt = evening_line() + prompt
