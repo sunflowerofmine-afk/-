@@ -11,9 +11,11 @@
 from __future__ import annotations
 
 import html
+import json
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import requests
 
@@ -269,6 +271,44 @@ def stock_table(day_rows: list[dict], price: dict, today_s: str, n: int = 150) -
                         "tv_x": round(r["krx_eok"] / h["avg20_eok"], 1) if h["avg20_eok"] else None, "days": h["n"]})
         out[r["code"]] = row
     return out
+
+
+def strong_leaders(snap: dict, top: int = 3) -> set[str]:
+    """그날 강했던 테마(구성 3종목 이상이 +3% 이상, 거래대금 가중 등락률 +3% 이상) 상위 top개의 1등 = 오른 종목 중 KRX 거래대금이 가장 큰 종목.
+
+    거래대금만 보면 삼성SDI·SK스퀘어 같은 대형주가 내린 날에도 매일 1등이 된다. 2026-12-28 대장주 백테스트와 같은 정의."""
+    st = snap.get("stocks") or {}
+    out: set[str] = set()
+    n = 0
+    for t in (snap.get("theme_flow") or {}).get("themes") or []:
+        m = [(st[c]["krx_eok"], st[c]["chg"], c) for c in t.get("members") or [] if c in st and st[c].get("krx_eok")]
+        up = [x for x in m if x[1] >= 3]
+        if len(up) < 3 or sum(a * b for a, b, _ in m) / sum(a for a, _, _ in m) < 3:
+            continue
+        out.add(max(up)[2])
+        n += 1
+        if n >= top:
+            break
+    return out
+
+
+def leader_days(app_dir: Path, today_s: str, k: int = 5) -> tuple[int, dict[str, list[str]]]:
+    """직전 k거래일(오늘 제외)에 강한 테마의 1등이던 날 — (자료가 있는 날 수, {종목코드: [MM-DD, ...]}). 15:35 파일 기준."""
+    files = [f for f in sorted(Path(app_dir).glob("20??-??-??_1535.json")) if f.name[:10] < today_s][-k:]
+    days: dict[str, list[str]] = {}
+    seen = 0
+    for f in files:
+        try:
+            snap = json.loads(f.read_text(encoding="utf-8"))
+        except Exception as e:
+            logger.warning(f"테마 1등 일수 — {f.name} 읽기 실패: {e}")
+            continue
+        if not (snap.get("theme_flow") or {}).get("themes"):
+            continue
+        seen += 1
+        for c in strong_leaders(snap):
+            days.setdefault(c, []).append(f.name[5:10])
+    return seen, days
 
 
 def new_highs_from(table: dict[str, dict], n: int = 100) -> list[dict]:
