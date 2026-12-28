@@ -75,7 +75,7 @@ def send_message(text: str) -> bool:
 
 
 def send_photo(path, caption: str = "", silent: bool = False) -> bool:
-    """이미지 한 장 전송 (테마 맵). preview 모드는 send_message와 같은 대상 규칙. silent=True면 소리·진동 없이(복기 카드)."""
+    """이미지 한 장 전송 (테마 맵). preview 모드는 send_message와 같은 대상 규칙. silent=True면 소리·진동 없이."""
     if not TELEGRAM_BOT_TOKEN:
         logger.error("TELEGRAM_BOT_TOKEN 미설정")
         return False

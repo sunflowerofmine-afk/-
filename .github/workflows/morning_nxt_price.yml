@@ -59,7 +59,6 @@ jobs:
           TZ: Asia/Seoul
           SIGNALS_DIR: /tmp/backup/data/signals
           NXT_MORNING_DIR: /tmp/backup/data/nxt_morning
-          TRADES_DIR: /tmp/backup/data/trades   # 보유 종목(텔레그램 입력) — 2026-11-17부터 수집 대상
         run: python -m scripts.fetch_morning_nxt
 
       - name: Commit to backup repo
