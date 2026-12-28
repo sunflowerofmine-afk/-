@@ -74,5 +74,5 @@ jobs:
             echo "::error::수집은 끝났는데 새 파일이 없습니다 — 저장 경로를 확인하세요."
             exit 1
           fi
-          git commit -m "nxt_morning: $(TZ=Asia/Seoul date +%Y-%m-%d) 프리장 가격(보유·투탑·신호)"
+          git commit -m "nxt_morning: $(TZ=Asia/Seoul date +%Y-%m-%d) 프리장 가격(투탑·전일 상위 30)"
           git push

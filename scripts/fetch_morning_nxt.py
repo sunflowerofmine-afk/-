@@ -6,6 +6,8 @@
    대상 = ① (없음 — 보유 종목은 2026-12-28 매매 기록을 카드 봇으로 합치며 뺐다)
           ② 투탑(삼성전자·SK하이닉스) — 항상 NXT 대상이라 수집 성공 여부의 기준이 된다
           ③ 전일 2차 신호 종목(있으면 덧붙임, 없어도 실패 아님)
+          ④ 전 거래일 정규장 거래대금 상위 30(2026-12-28 추가) — 다음 날 08시대에 팔 때와
+             09:00 시가에 팔 때를 견주려고 모은다. 저장만 하고 알림에는 쓰지 않는다.
    전에는 ③만 대상이었고, 신호 종목이 전부 NXT 미대상이면 exit 1로 끝나
    파일이 안 남았다(10월 중순부터 11-17까지 실패 다수).
    08:52 한 번 조회로 프리장 시가·고가·저가·현재가를 함께 저장한다
@@ -61,6 +63,8 @@ logger = logging.getLogger(__name__)
 _POLL_URL = "https://polling.finance.naver.com/api/realtime/domestic/stock/{code}"
 _ROOT     = Path(__file__).parent.parent
 _OUT_DIR     = Path(os.environ.get("NXT_MORNING_DIR") or (_ROOT / "data" / "nxt_morning"))
+_APP_DIR     = _ROOT / "data" / "app"      # 15:35 스냅샷(상위 150 종목표)
+TOP_N        = 30
 _SIGNALS_DIR = Path(os.environ.get("SIGNALS_DIR")     or (_ROOT / "data" / "signals"))
 
 
@@ -160,12 +164,36 @@ def _load_signal_prices(sig_date: str) -> dict[str, float]:
         return {}
 
 
+def _prev_day_top(today: date, n: int = TOP_N) -> tuple[str | None, dict[str, dict]]:
+    """전 거래일 정규장(KRX) 거래대금 상위 n. {code: {name, rank, prev_close}}.
+
+    우선주(코드 끝이 0이 아님)는 뺀다. 전 거래일 파일이 없으면 더 옛날 것으로 메우지 않고
+    빈 값을 돌려준다 — 날짜가 어긋난 '전일 종가'가 섞이면 비교가 조용히 틀어진다.
+    """
+    from scripts.market_calendar import get_prev_trading_day
+    p8 = get_prev_trading_day(today.strftime("%Y%m%d"))
+    if not p8:
+        return None, {}
+    day = f"{p8[:4]}-{p8[4:6]}-{p8[6:]}"
+    try:
+        snap = json.loads((_APP_DIR / f"{day}_1535.json").read_text(encoding="utf-8"))
+        rows = [(c, v) for c, v in (snap.get("stocks") or {}).items()
+                if c.endswith("0") and v.get("krx_eok") and v.get("price")]
+    except (OSError, ValueError) as e:
+        logger.warning(f"전 거래일 스냅샷을 못 읽음 {day}: {e}")
+        return None, {}
+    rows.sort(key=lambda x: -x[1]["krx_eok"])
+    top = {c: {"name": v.get("name"), "rank": i, "prev_close": int(v["price"])}
+           for i, (c, v) in enumerate(rows[:n], 1)}
+    return (day if top else None), top
+
+
 TWO_TOP = {"005930": "삼성전자", "000660": "SK하이닉스"}
 
 
 def _session_ohlc(code: str) -> dict:
     """진행 중인 NXT 세션의 시가·고가·저가·현재가. 블록이 없으면 전부 None."""
-    out = {"open": None, "high": None, "low": None, "last": None, "session": None}
+    out = {"open": None, "high": None, "low": None, "last": None, "value": None, "session": None}
     try:
         r = requests.get(_POLL_URL.format(code=code), headers=HEADERS, timeout=10)
         d = (r.json().get("datas") or [{}])[0] if r.ok else {}
@@ -173,12 +201,13 @@ def _session_ohlc(code: str) -> dict:
         if om:
             out.update(open=_to_int(om.get("openPrice")), high=_to_int(om.get("highPrice")),
                        low=_to_int(om.get("lowPrice")), last=_to_int(om.get("overPrice")),
+                       value=_to_int(om.get("accumulatedTradingValueRaw")),   # 그 세션 누적 거래대금(원)
                        session=f'{om.get("tradingSessionType") or ""}/{om.get("overMarketStatus") or ""}')
             # 프리장이 아니면(예: 2026-11-19 수능일 "/PREOPEN") 시가·고가·저가·현재가가 전부
             # 전일 정규장 종가와 같았다(관측) — 프리장 값으로 쓰면 안 되므로 비운다.
             if om.get("tradingSessionType") != "PRE_MARKET":
                 out["prev_close_echo"] = out["last"]
-                out.update(open=None, high=None, low=None, last=None)
+                out.update(open=None, high=None, low=None, last=None, value=None)
     except Exception as e:
         logger.warning(f"[{code}] 세션 시세 실패: {e}")
     return out
@@ -208,6 +237,13 @@ def main() -> int:
     sig_prices = _load_signal_prices(sig_date) if sig_date else {}
     for code, name in sigs.items():
         targets.setdefault(code, {"name": name, "role": "신호", "signal_price": sig_prices.get(code)})
+    top_date, top = _prev_day_top(today)
+    for code, t in top.items():
+        targets.setdefault(code, {"name": t["name"], "role": "상위30"}).update(
+            rank=t["rank"], prev_close=t["prev_close"])
+    if len(top) < TOP_N:
+        # 투탑은 계속 모으되, 상위 30이 빠졌다는 사실이 초록불에 묻히지 않게 경고를 남긴다
+        print(f"::warning::전 거래일 상위 {TOP_N} 중 {len(top)}개만 대상 — data/app 15:35 스냅샷 확인")
 
     prices: dict[str, dict] = {}
     for code, t in targets.items():
@@ -220,6 +256,9 @@ def main() -> int:
         if base:
             row["low_pct"] = _pct(q["low"], base)
             row["last_pct"] = _pct(q["last"], base)
+        if t.get("prev_close"):
+            row["open_vs_close"] = _pct(q["open"], t["prev_close"])
+            row["last_vs_close"] = _pct(q["last"], t["prev_close"])
         if t.get("stop") and q["low"]:
             row["stop_touched"] = q["low"] <= t["stop"]
         prices[code] = row
@@ -232,7 +271,7 @@ def main() -> int:
         logger.error(f"08:52에 프리장 세션이 아니다 {sessions} — 프리장 시각이 바뀐 날(수능 등)일 수 있다. 값은 비워 저장한다")
     result = {"date": today.isoformat(), "fetched_at": now.strftime("%H:%M"),
               "premarket_ok": premarket_ok, "sessions": sessions,
-              "signal_date": sig_date, "prices": prices}
+              "signal_date": sig_date, "top_date": top_date, "top_count": len(top), "prices": prices}
     _OUT_DIR.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     logger.info(f"저장: {out_path}")
