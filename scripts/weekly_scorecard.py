@@ -33,7 +33,13 @@ def cap_of(steps: dict) -> str:
     """카드 봇 worker.js capOf와 같은 계산. 거기를 바꾸면 여기도 바꾼다."""
     s4 = steps.get("4") or {}
     marks = len((steps.get("1") or {}).get("tg") or [])
-    if s4.get("tg") or not (s4.get("choice") or "").startswith(("🆕", "👀")):
+    choice = s4.get("choice") or ""
+    if choice in ("지킴", "밀림", "못 봄"):   # 2026-12-29부터: 60일 고가와의 거리는 봇이 적은 값(spot)으로 본다
+        vs60 = (s4.get("spot") or {}).get("vs60")
+        opened = choice == "지킴" and vs60 is not None and vs60 >= -3
+    else:
+        opened = choice.startswith(("🆕", "👀"))
+    if s4.get("tg") or not opened:
         return "무포"
     return "일부(소액)" if marks <= 1 else "저비중" if marks <= 3 else "적극"
 
